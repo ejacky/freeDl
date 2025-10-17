@@ -13,31 +13,16 @@ chrome.runtime.onConnect.addListener((port) => {
 // 存储检测到的m3u8 URL
 const detectedUrls = new Map();
 
-// 更全面的m3u8检测函数
-function isM3u8Url(url) {
-    if (!url || typeof url !== 'string') return false;
+// 从utils.js加载工具函数
+let isM3u8Url;
 
-    // 检查是否包含.m3u8
-    if (url.includes('.m3u8')) return true;
-
-    // 检查是否是HLS流URL
-    if (url.includes('m3u8') || url.includes('hls')) return true;
-
-    // 检查常见的流媒体URL模式
-    const hlsPatterns = [
-        /\.m3u8(\?|$)/i,
-        /\/playlist\.m3u8/i,
-        /\/index\.m3u8/i,
-        /\/master\.m3u8/i,
-        /\/stream\.m3u8/i,
-        /\/hls\//i,
-        /\/stream\//i,
-        /\/playlist\//i,
-        /\/manifest(\?|$)/i,
-        /\/master(\?|$)/i
-    ];
-
-    return hlsPatterns.some(pattern => pattern.test(url));
+// 加载工具函数
+if (typeof window !== 'undefined' && window.VideoDownloaderUtils) {
+    isM3u8Url = window.VideoDownloaderUtils.isM3u8Url;
+} else {
+    // 如果在background context中，需要动态加载
+    importScripts('utils.js');
+    isM3u8Url = self.VideoDownloaderUtils.isM3u8Url;
 }
 
 // 使用webRequest API监听网络请求
@@ -230,6 +215,10 @@ async function downloadM3U8Video(m3u8Url, videoName) {
     try {
         console.log('Downloading M3U8:', m3u8Url);
 
+        // 确保工具函数已加载
+        ensureParseM3U8Loaded();
+        ensureUtilsLoaded();
+
         const response = await fetch(m3u8Url);
         const m3u8Content = await response.text();
 
@@ -335,44 +324,70 @@ async function downloadSegments(segmentUrls) {
     return new Blob([combinedArray], { type: 'video/mp4' });
 }
 
-function parseM3U8(content, baseUrl) {
-    const lines = content.split('\n');
-    const segments = [];
-    let basePath = baseUrl.substring(0, baseUrl.lastIndexOf('/') + 1);
+// 从utils.js加载parseM3U8函数
+let parseM3U8;
 
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
+// 确保parseM3U8函数可用
+function ensureParseM3U8Loaded() {
+    if (typeof window !== 'undefined' && window.VideoDownloaderUtils) {
+        parseM3U8 = window.VideoDownloaderUtils.parseM3U8;
+    } else if (typeof self !== 'undefined' && self.VideoDownloaderUtils) {
+        parseM3U8 = self.VideoDownloaderUtils.parseM3U8;
+    } else {
+        // 如果工具函数未加载，提供备用实现
+        parseM3U8 = function(content, baseUrl) {
+            const lines = content.split('\n');
+            const segments = [];
+            let basePath = baseUrl.substring(0, baseUrl.lastIndexOf('/') + 1);
 
-        if (line.startsWith('#EXTINF:')) {
-            const nextLine = lines[i + 1];
-            if (nextLine && !nextLine.startsWith('#')) {
-                let segmentUrl = nextLine.trim();
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
 
-                if (!segmentUrl.startsWith('http')) {
-                    if (segmentUrl.startsWith('/')) {
-                        const baseUrlObj = new URL(baseUrl);
-                        segmentUrl = baseUrlObj.origin + segmentUrl;
-                    } else {
-                        segmentUrl = basePath + segmentUrl;
+                if (line.startsWith('#EXTINF:')) {
+                    const nextLine = lines[i + 1];
+                    if (nextLine && !nextLine.startsWith('#')) {
+                        let segmentUrl = nextLine.trim();
+
+                        if (!segmentUrl.startsWith('http')) {
+                            if (segmentUrl.startsWith('/')) {
+                                const baseUrlObj = new URL(baseUrl);
+                                segmentUrl = baseUrlObj.origin + segmentUrl;
+                            } else {
+                                segmentUrl = basePath + segmentUrl;
+                            }
+                        }
+
+                        segments.push(segmentUrl);
                     }
                 }
-
-                segments.push(segmentUrl);
             }
-        }
-    }
 
-    return segments;
+            return segments;
+        };
+    }
 }
 
-function createBlobUrl(blob) {
-    return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = function (e) {
-            resolve(e.target.result);
+// 从utils.js加载createBlobUrl函数
+let createBlobUrl;
+
+// 确保工具函数可用
+function ensureUtilsLoaded() {
+    if (typeof window !== 'undefined' && window.VideoDownloaderUtils) {
+        createBlobUrl = window.VideoDownloaderUtils.createBlobUrl;
+    } else if (typeof self !== 'undefined' && self.VideoDownloaderUtils) {
+        createBlobUrl = self.VideoDownloaderUtils.createBlobUrl;
+    } else {
+        // 如果工具函数未加载，提供备用实现
+        createBlobUrl = function(blob) {
+            return new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onload = function (e) {
+                    resolve(e.target.result);
+                };
+                reader.readAsDataURL(blob);
+            });
         };
-        reader.readAsDataURL(blob);
-    });
+    }
 }
 
 async function handleDownloadRequest(url, downloadPath) {

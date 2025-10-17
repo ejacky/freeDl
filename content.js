@@ -2,6 +2,119 @@
 (function () {
     'use strict';
 
+    // 等待工具函数加载
+    function ensureUtilsLoaded() {
+        if (typeof window.VideoDownloaderUtils === 'undefined') {
+            // 如果工具函数未加载，创建简单的备用实现
+            window.VideoDownloaderUtils = {
+                isM3u8Url: function(url) {
+                    if (!url || typeof url !== 'string') return false;
+                    return url.includes('.m3u8') || url.includes('m3u8') || url.includes('hls');
+                },
+                formatDuration: function(seconds) {
+                    if (seconds < 1) return null;
+                    const hours = Math.floor(seconds / 3600);
+                    const minutes = Math.floor((seconds % 3600) / 60);
+                    const secs = Math.floor(seconds % 60);
+                    
+                    if (hours > 0) {
+                        return `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+                    } else if (minutes > 0) {
+                        return `${minutes}:${secs.toString().padStart(2, '0')}`;
+                    } else {
+                        return `${secs}秒`;
+                    }
+                },
+                extractUrlsFromText: function(text) {
+                    const urlPatterns = [
+                        /https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/gi,
+                        /https?:\/\/[^\s"'<>]*\/hls\/[^\s"'<>]*/gi,
+                        /https?:\/\/[^\s"'<>]*\/stream\/[^\s"'<>]*/gi
+                    ];
+                    
+                    const urls = [];
+                    for (const pattern of urlPatterns) {
+                        const matches = text.match(pattern) || [];
+                        urls.push(...matches);
+                    }
+                    
+                    return [...new Set(urls)].filter(url => this.isM3u8Url(url));
+                },
+                validateM3u8UrlAndGetDuration: async function(url) {
+                    try {
+                        const response = await fetch(url, {
+                            method: 'GET',
+                            mode: 'cors',
+                            credentials: 'omit',
+                            redirect: 'follow'
+                        });
+
+                        if (!response.ok) {
+                            return { isValid: false, duration: null };
+                        }
+
+                        const content = await response.text();
+                        if (!content || content.trim().length === 0) {
+                            return { isValid: false, duration: null };
+                        }
+
+                        const m3u8Markers = ['#EXTM3U', '#EXTINF:', '#EXT-X-STREAM-INF:'];
+                        const hasValidMarker = m3u8Markers.some(marker => content.includes(marker));
+                        if (!hasValidMarker) {
+                            return { isValid: false, duration: null };
+                        }
+
+                        return { isValid: true, duration: null };
+                    } catch (error) {
+                        return { isValid: false, duration: null };
+                    }
+                },
+                checkGlobalVariables: function() {
+                    const urls = [];
+                    const globalVarNames = ['videoUrl', 'streamUrl', 'm3u8Url', 'hlsUrl', 'playlistUrl'];
+                    
+                    for (const varName of globalVarNames) {
+                        try {
+                            const value = window[varName];
+                            if (value && typeof value === 'string' && this.isM3u8Url(value)) {
+                                urls.push(value);
+                            }
+                        } catch (e) {
+                            // 忽略访问错误
+                        }
+                    }
+                    return urls;
+                },
+                checkStorageForUrls: function() {
+                    const urls = [];
+                    try {
+                        for (let i = 0; i < localStorage.length; i++) {
+                            const key = localStorage.key(i);
+                            const value = localStorage.getItem(key);
+                            if (value && this.isM3u8Url(value)) {
+                                urls.push(value);
+                            }
+                        }
+                        
+                        for (let i = 0; i < sessionStorage.length; i++) {
+                            const key = sessionStorage.key(i);
+                            const value = sessionStorage.getItem(key);
+                            if (value && this.isM3u8Url(value)) {
+                                urls.push(value);
+                            }
+                        }
+                    } catch (e) {
+                        console.log('检查存储时出错:', e);
+                    }
+                    return urls;
+                }
+            };
+        }
+    }
+
+    // 确保工具函数可用
+    ensureUtilsLoaded();
+
     // 监听来自popup和后台脚本的消息
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabId = message.tabId;
@@ -91,126 +204,14 @@
         });
     }
 
+    // 使用工具函数中的formatDuration
     function formatDuration(seconds) {
-        if (seconds < 1) return null;
-
-        const hours = Math.floor(seconds / 3600);
-        const minutes = Math.floor((seconds % 3600) / 60);
-        const secs = Math.floor(seconds % 60);
-
-        if (hours > 0) {
-            return `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-        } else if (minutes > 0) {
-            return `${minutes}:${secs.toString().padStart(2, '0')}`;
-        } else {
-            return `${secs}秒`;
-        }
+        return window.VideoDownloaderUtils.formatDuration(seconds);
     }
 
+    // 使用工具函数中的validateM3u8UrlAndGetDuration
     async function validateM3u8UrlAndGetDuration(url) {
-        try {
-            console.log('验证m3u8 URL并获取时长:', url);
-
-            const response = await fetch(url, {
-                method: 'GET',
-                mode: 'cors',
-                credentials: 'omit',
-                redirect: 'follow'
-            });
-
-            if (!response.ok) {
-                console.warn('m3u8 URL验证失败 - HTTP错误:', url, response.status);
-                return { isValid: false, duration: null };
-            }
-
-            const content = await response.text();
-
-            // 检查是否包含有效的m3u8内容
-            if (!content || content.trim().length === 0) {
-                console.warn('m3u8 URL验证失败 - 内容为空:', url);
-                return { isValid: false, duration: null };
-            }
-
-            // 检查是否包含m3u8格式的关键标识
-            const m3u8Markers = [
-                '#EXTM3U',
-                '#EXTINF:',
-                '#EXT-X-STREAM-INF:',
-                '#EXT-X-TARGETDURATION:',
-                '#EXT-X-MEDIA-SEQUENCE:'
-            ];
-
-            const hasValidMarker = m3u8Markers.some(marker => content.includes(marker));
-            if (!hasValidMarker) {
-                console.warn('m3u8 URL验证失败 - 不包含有效的m3u8标记:', url);
-                return { isValid: false, duration: null };
-            }
-
-            // 检查是否包含媒体片段链接
-            const lines = content.split('\n').map(line => line.trim()).filter(line => line);
-            const hasMediaSegments = lines.some(line =>
-                !line.startsWith('#') &&
-                (line.endsWith('.ts') || line.includes('.ts?') || line.includes('segment'))
-            );
-
-            if (!hasMediaSegments) {
-                // 可能是主播放列表，检查是否包含子播放列表
-                const hasVariantStream = lines.some(line =>
-                    line.includes('#EXT-X-STREAM-INF:') ||
-                    (line.includes('.m3u8') && !line.startsWith('#'))
-                );
-
-                if (!hasVariantStream) {
-                    console.warn('m3u8 URL验证失败 - 不包含媒体片段或子播放列表:', url);
-                    return { isValid: false, duration: null };
-                }
-            }
-
-            // 计算时长（仅适用于m3u8格式）
-            let duration = null;
-            if (url.includes('.m3u8')) {
-                let totalDuration = 0;
-
-                for (let i = 0; i < lines.length; i++) {
-                    const line = lines[i];
-
-                    // 检查 #EXTINF 标签
-                    if (line.startsWith('#EXTINF:')) {
-                        const durationMatch = line.match(/#EXTINF:([\d.]+)/);
-                        if (durationMatch) {
-                            const segmentDuration = parseFloat(durationMatch[1]);
-                            if (!isNaN(segmentDuration)) {
-                                totalDuration += segmentDuration;
-                            }
-                        }
-                    }
-
-                    // 检查 #EXT-X-TARGETDURATION
-                    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
-                        const targetDurationMatch = line.match(/#EXT-X-TARGETDURATION:([\d.]+)/);
-                        if (targetDurationMatch) {
-                            const targetDuration = parseFloat(targetDurationMatch[1]);
-                            if (!isNaN(targetDuration) && totalDuration === 0) {
-                                // 如果没有找到EXTINF，使用targetduration作为估算
-                                const segmentCount = lines.filter(l => !l.startsWith('#') && l.length > 0).length;
-                                totalDuration = targetDuration * segmentCount;
-                            }
-                        }
-                    }
-                }
-
-                if (totalDuration > 0) {
-                    duration = formatDuration(totalDuration);
-                }
-            }
-
-            console.log(`m3u8 URL验证成功: ${url}, 时长: ${duration || '未知'}`);
-            return { isValid: true, duration: duration };
-
-        } catch (error) {
-            console.warn('m3u8 URL验证出错:', url, error.message);
-            return { isValid: false, duration: null };
-        }
+        return await window.VideoDownloaderUtils.validateM3u8UrlAndGetDuration(url);
     }
 
     async function detectVideoUrls() {
@@ -388,189 +389,29 @@
         }
     }
 
+    // 使用工具函数中的isM3u8Url
     function isM3u8Url(url) {
-        if (!url || typeof url !== 'string') return false;
-
-        // 检查是否包含.m3u8
-        if (url.includes('.m3u8')) return true;
-
-        // 检查是否是HLS流URL
-        if (url.includes('m3u8') || url.includes('hls')) return true;
-
-        // 检查常见的流媒体URL模式（扩展模式）
-        const hlsPatterns = [
-            /\.m3u8(\?|$)/i,
-            /\/playlist\.m3u8/i,
-            /\/index\.m3u8/i,
-            /\/master\.m3u8/i,
-            /\/stream\.m3u8/i,
-            /\/hls\//i,
-            /\/stream\//i,
-            /\/playlist\//i,
-            /\/manifest(\?|$)/i,
-            /\/master(\?|$)/i,
-            /\/index(\?|$)/i,
-            /\/playlist(\?|$)/i,
-            /\/stream(\?|$)/i,
-            /\/hls-manifest/i,
-            /\/manifest-hls/i,
-            /\/video\/.*\/manifest/i,
-            /\/vod\/.*\.m3u8/i,
-            /\/live\/.*\.m3u8/i,
-            /\/streaming\/.*\.m3u8/i,
-            /\/media\/.*\.m3u8/i,
-            /\/content\/.*\.m3u8/i,
-            /\/video\/.*\.m3u8/i,
-            /\/videos\/.*\.m3u8/i,
-            /\/clip\//i,
-            /\/segment\//i,
-            /\/chunks\//i,
-            /\/fragments\//i,
-            /\/ts\//i,
-            /\.ts\?.*m3u8/i,
-            /\/playlist.*\.m3u8/i,
-            /\/index.*\.m3u8/i,
-            /\/master.*\.m3u8/i,
-            /\/stream.*\.m3u8/i,
-            /\/hls.*\.m3u8/i
-        ];
-
-        return hlsPatterns.some(pattern => pattern.test(url));
+        return window.VideoDownloaderUtils.isM3u8Url(url);
     }
 
+    // 使用工具函数中的extractUrlsFromText
     function extractUrlsFromText(text) {
-        // 更全面的URL匹配模式（包括m3u8相关的各种格式）
-        const urlPatterns = [
-            // 标准m3u8 URL
-            /https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/[^\s"'<>]*\.m3u8[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\.m3u8[^\s"'<>]*/gi,
-
-            // HLS流URL模式
-            /https?:\/\/[^\s"'<>]*\/hls\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/stream\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/playlist\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/manifest[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/master[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/index[^\s"'<>]*/gi,
-
-            // 更长的路径模式
-            /https?:\/\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\.m3u8[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\/[^\s"'<>]*\.m3u8[^\s"'<>]*/gi,
-
-            // 包含查询参数的m3u8
-            /https?:\/\/[^\s"'<>]*\.m3u8\?[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/[^\s"'<>]*\.m3u8\?[^\s"'<>]*/gi,
-
-            // 常见的流媒体路径
-            /https?:\/\/[^\s"'<>]*\/vod\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/live\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/streaming\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/media\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/content\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/video\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/videos\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/clip\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/segment\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/chunks\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/fragments\/[^\s"'<>]*/gi,
-            /https?:\/\/[^\s"'<>]*\/ts\/[^\s"'<>]*/gi
-        ];
-
-        const urls = [];
-        for (const pattern of urlPatterns) {
-            const matches = text.match(pattern) || [];
-            urls.push(...matches);
-        }
-
-        // 过滤出真正的m3u8 URL
-        return [...new Set(urls)].filter(url => isM3u8Url(url));
+        return window.VideoDownloaderUtils.extractUrlsFromText(text);
     }
 
+    // 使用工具函数中的checkStorageForUrls
     function checkStorageForUrls() {
-        const urls = [];
-
-        try {
-            // 检查localStorage
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                const value = localStorage.getItem(key);
-                if (value && isM3u8Url(value)) {
-                    urls.push(value);
-                }
-            }
-
-            // 检查sessionStorage
-            for (let i = 0; i < sessionStorage.length; i++) {
-                const key = sessionStorage.key(i);
-                const value = sessionStorage.getItem(key);
-                if (value && isM3u8Url(value)) {
-                    urls.push(value);
-                }
-            }
-        } catch (e) {
-            console.log('检查存储时出错:', e);
-        }
-
-        return urls;
+        return window.VideoDownloaderUtils.checkStorageForUrls();
     }
 
+    // 使用工具函数中的checkGlobalVariables
     function checkGlobalVariables() {
-        const urls = [];
-
-        try {
-            // 检查常见的全局变量名
-            const globalVarNames = [
-                'videoUrl', 'video_url', 'streamUrl', 'stream_url', 'm3u8Url', 'm3u8_url',
-                'hlsUrl', 'hls_url', 'playlistUrl', 'playlist_url', 'sourceUrl', 'source_url',
-                'mediaUrl', 'media_url', 'streamSource', 'stream_source', 'videoSource', 'video_source',
-                'url', 'src', 'source', 'stream', 'video', 'playlist', 'hls', 'm3u8'
-            ];
-
-            for (const varName of globalVarNames) {
-                try {
-                    const value = window[varName];
-                    if (value && typeof value === 'string' && isM3u8Url(value)) {
-                        urls.push(value);
-                    } else if (value && typeof value === 'object') {
-                        // 如果是对象，检查其属性
-                        const objUrls = findUrlsInObject(value);
-                        urls.push(...objUrls);
-                    }
-                } catch (e) {
-                    // 忽略访问错误
-                }
-            }
-        } catch (e) {
-            console.log('检查全局变量时出错:', e);
-        }
-
-        return urls;
+        return window.VideoDownloaderUtils.checkGlobalVariables();
     }
 
+    // 使用工具函数中的findUrlsInObject
     function findUrlsInObject(obj, depth = 0) {
-        const urls = [];
-
-        if (depth > 3) return urls; // 防止深度递归
-
-        try {
-            if (obj && typeof obj === 'object') {
-                for (const key in obj) {
-                    if (obj.hasOwnProperty(key)) {
-                        const value = obj[key];
-                        if (typeof value === 'string' && isM3u8Url(value)) {
-                            urls.push(value);
-                        } else if (typeof value === 'object' && value !== null) {
-                            urls.push(...findUrlsInObject(value, depth + 1));
-                        }
-                    }
-                }
-            }
-        } catch (e) {
-            // 忽略访问错误
-        }
-
-        return urls;
+        return window.VideoDownloaderUtils.findUrlsInObject(obj, depth);
     }
 
     // 全局存储拦截到的URL

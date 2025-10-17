@@ -1,4 +1,24 @@
 // popup.js - Chrome扩展弹窗脚本
+
+// 确保工具函数可用
+function ensureUtilsLoaded() {
+    if (typeof window.VideoDownloaderUtils === 'undefined') {
+        // 如果工具函数未加载，创建简单的备用实现
+        window.VideoDownloaderUtils = {
+            sanitizeFileName: function(name) {
+                return name.replace(/[\\/:*?"\u003c\u003e|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120);
+            },
+            truncateUrl: function(url, maxLength) {
+                if (url.length <= maxLength) return url;
+                return url.substring(0, maxLength - 3) + '...';
+            }
+        };
+    }
+}
+
+// 确保工具函数在DOM加载前可用
+ensureUtilsLoaded();
+
 document.addEventListener('DOMContentLoaded', async function () {
     const statusDiv = document.getElementById('status');
     const videoInfoDiv = document.getElementById('videoInfo');
@@ -396,15 +416,15 @@ document.addEventListener('DOMContentLoaded', async function () {
 
 
 
-// 辅助函数：截断URL
+// 使用工具函数中的truncateUrl
 function truncateUrl(url, maxLength) {
-    if (url.length <= maxLength) return url;
-    return url.substring(0, maxLength - 3) + '...';
+    return window.VideoDownloaderUtils.truncateUrl(url, maxLength);
 }
 
 
 
 
+// 使用工具函数中的sanitizeFileName
 function sanitizeFileName(name) {
-    return name.replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return window.VideoDownloaderUtils.sanitizeFileName(name);
 }

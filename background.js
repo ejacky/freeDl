@@ -65,6 +65,8 @@ function setupWebRequestListener() {
                         // 忽略内容脚本未加载的错误
                     });
                 }
+            } else {
+                console.log('不是m3u8请求:', details.url);
             }
         },
         { urls: ["<all_urls>"] },
@@ -149,6 +151,17 @@ async function setupDebuggerListener(tabId) {
     }
 }
 
+// Helper function to convert ArrayBuffer to Base64
+function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const len = bytes.byteLength;
+    for (let i = 0; i < len; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+}
+
 chrome.runtime.onInstalled.addListener(() => {
     console.log('Video Downloader 扩展已安装');
     setupWebRequestListener();
@@ -228,7 +241,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 async function downloadM3U8Video(m3u8Url, videoName) {
     try {
-        console.log('Downloading M3U8:', m3u8Url);
+        console.log('[DOWNLOAD] Starting M3U8 download:', m3u8Url);
 
         const response = await fetch(m3u8Url);
         const m3u8Content = await response.text();
@@ -241,19 +254,78 @@ async function downloadM3U8Video(m3u8Url, videoName) {
             throw new Error('No video segments found in M3U8 file');
         }
 
-        console.log('Found segments:', segmentUrls.length);
+        console.log('[DOWNLOAD] Found segments:', segmentUrls.length);
 
         const videoBlob = await downloadSegments(segmentUrls);
 
         const filename = `${videoName}.mp4`;
 
-        const blobUrl = await createBlobUrl(videoBlob);
+        // Method 1: Use Chrome extension downloads API with blob URL
+        try {
+            console.log('[DOWNLOAD] Processing blob for download, size:', videoBlob.size);
 
-        await chrome.downloads.download({
-            url: blobUrl,
-            filename: filename,
-            saveAs: false
-        });
+            // For Chrome extensions, we need to create a blob URL through the main extension context
+            // which is not accessible in background scripts. Instead, we'll use a different approach:
+
+            // Convert blob to a downloadable resource
+            const arrayBuffer = await videoBlob.arrayBuffer();
+
+            // For large files, we'll use alternative method
+            const ONE_MB = 1024 * 1024;
+            if (arrayBuffer.byteLength > 5 * ONE_MB) {
+                console.warn(`[DOWNLOAD] Large file detected (${(arrayBuffer.byteLength / ONE_MB).toFixed(2)}MB). Using chunk download method.`);
+
+                // Send to content script or local server for large file handling
+                // Use a service to handle the download
+                throw new Error('File too large for direct download');
+            }
+
+            // For smaller files, convert to data URL
+            const base64Data = arrayBufferToBase64(arrayBuffer);
+            const dataUrl = `data:video/mp4;base64,${base64Data}`;
+
+            console.log('[DOWNLOAD] Data URL created, length:', dataUrl.length);
+
+            const downloadId = await chrome.downloads.download({
+                url: dataUrl,
+                filename: filename,
+                saveAs: false
+            });
+
+            console.log('[DOWNLOAD] Download initiated:', downloadId);
+
+        } catch (error) {
+            console.error('[DOWNLOAD] Direct download failed:', error);
+
+            // Method 2: Use local server approach for large files
+            console.log('[DOWNLOAD] Attempting local server download...');
+
+            // Store blob temporarily and notify popup/content script
+            const arrays = await videoBlob.arrayBuffer();
+
+            // Convert to base64 in chunks to avoid memory issues
+            let base64 = '';
+            const chunkSize = 65536; // 64KB chunks
+            const bytes = new Uint8Array(arrays);
+
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+                const chunk = bytes.slice(i, i + chunkSize);
+                base64 += String.fromCharCode.apply(null, chunk);
+            }
+
+            const fullBase64 = btoa(base64);
+
+            // Send message to popup/content script to handle the download
+            chrome.runtime.sendMessage({
+                action: 'handleLargeDownload',
+                dataUrl: `data:video/mp4;base64,${fullBase64}`,
+                filename: filename
+            }).catch(err => {
+                console.error('[DOWNLOAD] Failed to send message:', err);
+            });
+
+            console.log('[DOWNLOAD] Large download request sent to popup');
+        }
 
         // Send completion message
         // if (progressPort) {

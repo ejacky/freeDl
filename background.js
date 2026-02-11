@@ -1,6 +1,25 @@
 // background.js - Chrome扩展后台脚本
 let progressPort = null;
 let offscreenDocument = null;
+// 存储检测到的m3u8 URL（内存 + session 持久化，避免 SW 休眠后丢失）
+const detectedUrls = new Map();
+
+const DETECTED_URLS_STORAGE_KEY = 'detectedUrls';
+
+// 跟踪当前下载状态 - 从 session 存储初始化
+let currentDownload = {
+    isActive: false,
+    startTime: null,
+    tabId: null,
+    url: null
+};
+let currentProgress = {
+    percentage: 0,
+    current: 0,
+    total: 0,
+    message: '',
+    lastUpdate: null
+};
 
 // Offscreen document management functions
 async function getOrCreateOffscreenDocument() {
@@ -45,10 +64,7 @@ async function closeOffscreenDocument() {
     }
 }
 
-// 存储检测到的m3u8 URL（内存 + session 持久化，避免 SW 休眠后丢失）
-const detectedUrls = new Map();
 
-const DETECTED_URLS_STORAGE_KEY = 'detectedUrls';
 
 /** 将某 tab 的 URL 集合写入 session 存储，SW 重启后可恢复 */
 function persistDetectedUrlsForTab(tabId) {
@@ -86,23 +102,7 @@ async function restoreDetectedUrlsFromSession() {
     }
 }
 
-// Connection for progress updates
-progressPort = null;
 
-// 跟踪当前下载状态 - 从 session 存储初始化
-let currentDownload = {
-    isActive: false,
-    startTime: null,
-    tabId: null,
-    url: null
-};
-let currentProgress = {
-    percentage: 0,
-    current: 0,
-    total: 0,
-    message: '',
-    lastUpdate: null
-};
 
 // 尝试从 session 中恢复 currentDownload 和 currentProgress
 (async () => {
@@ -600,9 +600,12 @@ async function downloadM3U8WithStream(segmentUrls, filename, estimatedSize) {
                     if (message.action === 'streamDownloadProgress' && sender.id === chrome.runtime.id) {
                         if (message.data.type === 'downloadComplete') {
                             chrome.runtime.onMessage.removeListener(messageListener);
+                            message.data.message = '合并中，加载即将完成'
+                            updateDownloadStatus(message.data)
                             // Filter out blobs as they cannot be transferred via chrome messages
                             resolve({ finalBlobUrl: message.data.finalBlobUrl, blobUrls: message.data.blobUrls, totalSize: message.data.totalSize });
                         } else if (message.data.type === 'progress') {
+                            updateDownloadStatus(message.data)
                             // Forward progress to popup
                             if (progressPort) {
                                 progressPort.postMessage(message.data);
@@ -708,6 +711,22 @@ async function downloadBlobUrlsAsParts(finalBlobUrl, blobUrls, filename) {
 
         // Request cleanup of blob URLs after successful download
         requestBlobUrlCleanup(cleanupBoblUrls);
+
+        let currentDownload = {
+            isActive: false,
+            startTime: null,
+            tabId: null,
+            url: null
+        };
+        let currentProgress = {
+            percentage: 0,
+            current: 0,
+            total: 0,
+            message: '',
+            lastUpdate: null
+        };
+
+        updateDownloadStatus({ ...currentDownload, ...currentProgress })
 
         console.log('[BACKGROUND] Successfully downloaded merged file:', filename);
     } catch (error) {
@@ -830,7 +849,7 @@ async function downloadSegments(segmentUrls, failOnError = false) {
                 lastUpdate: Date.now()
             };
 
-            await updateDownloadField({ 'currentProgress': currentProgress })
+            await updateDownloadStatus(currentProgress)
         }
 
         // 当达到内存限制时，合并当前chunks并创建临时blob
@@ -1031,7 +1050,7 @@ function parseM3U8(content, baseUrl) {
             try {
                 new URL(segmentUrl);
                 segments.push(segmentUrl);
-                console.log(`Added segment ${segments.length}: ${segmentUrl}`);
+                //console.log(`Added segment ${segments.length}: ${segmentUrl}`);
             } catch (e) {
                 console.error(`Invalid segment URL after processing: ${segmentUrl}`);
             }

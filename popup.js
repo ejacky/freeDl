@@ -112,15 +112,18 @@ document.addEventListener('DOMContentLoaded', async function () {
 
         chrome.storage.session.get('currentDownload').then((res) => {
             const currentDownload = res.currentDownload || { isActive: false };
-            if (currentDownload && currentDownload.isDownloading) {
+            console.log('currentDownload.isDownloading' + currentDownload + currentDownload.isActive)
+            if (currentDownload && currentDownload.isActive) {
                 showStatus('检测到正在进行的下载，请稍候或等待下载完成', 'info');
                 isDownloading = true;
+                downloadBtn.disabled = true;
 
                 // 如果有当前进度，立即显示
-                if (response.currentProgress && response.currentProgress.percentage > 0) {
+                if (currentDownload.percentage > 0) {
                     currentDownloadId = null; // 为了简化，不保存 ID
-                    const progress = response.currentProgress;
+                    const progress = currentDownload;
                     progressContainer.classList.remove('hidden');
+
                     updateProgress(progress.percentage, progress.message);
                 }
             }

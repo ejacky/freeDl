@@ -67,3 +67,9 @@
 [2026-02-09] 修复: 用 chrome.storage.session 持久化 detectedUrls，解决 SW 休眠后打开 popup 有时无数据的问题；getDetectedUrls 无内存时从 session 恢复 (background.js)
 
 [2026-02-09] 修复: 移除 background.js 中的 ES module import，改为本文件内声明 DETECTED_URLS_STORAGE_KEY，避免“Cannot use import statement outside a module” 报错 (background.js)
+
+[2026-02-09] 文档: 新增 m3u8 时长计算修复 Spec，明确成功标准与降级策略 (./.cursor/scopes/M3u8DurationFix.md)
+
+[2026-02-09] 文档: 更新 Spec：确认 master playlist 显示未知、无需标注估算、并加入用户复现样例验收 (./.cursor/scopes/M3u8DurationFix.md)
+
+[2026-02-09] 修复: 调整 popup m3u8 时长算法——优先 EXTINF 求和，仅在无 EXTINF 时用 TARGETDURATION*片段数估算，避免双计导致偏大 (popup.js)

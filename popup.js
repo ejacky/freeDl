@@ -215,6 +215,9 @@ document.addEventListener('DOMContentLoaded', async function () {
             let duration = null;
             if (url.includes('.m3u8')) {
                 let totalDuration = 0;
+                let hasExtinf = false;
+                let targetDuration = null;
+                let mediaSegmentCount = 0;
 
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
@@ -226,26 +229,38 @@ document.addEventListener('DOMContentLoaded', async function () {
                             const segmentDuration = parseFloat(durationMatch[1]);
                             if (!isNaN(segmentDuration)) {
                                 totalDuration += segmentDuration;
+                                hasExtinf = true;
                             }
                         }
+                        continue;
                     }
 
                     // 检查 #EXT-X-TARGETDURATION
                     if (line.startsWith('#EXT-X-TARGETDURATION:')) {
                         const targetDurationMatch = line.match(/#EXT-X-TARGETDURATION:([\d.]+)/);
                         if (targetDurationMatch) {
-                            const targetDuration = parseFloat(targetDurationMatch[1]);
-                            if (!isNaN(targetDuration) && totalDuration === 0) {
-                                // 如果没有找到EXTINF，使用targetduration作为估算
-                                const segmentCount = lines.filter(l => !l.startsWith('#') && l.length > 0).length;
-                                totalDuration = targetDuration * segmentCount;
+                            const parsed = parseFloat(targetDurationMatch[1]);
+                            if (!isNaN(parsed)) {
+                                targetDuration = parsed;
                             }
+                        }
+                        continue;
+                    }
+
+                    // 统计媒体片段数量（用于无 EXTINF 时的降级估算）
+                    if (!line.startsWith('#')) {
+                        // 过滤掉 master playlist 里的 variant `.m3u8` 行
+                        if (!line.includes('.m3u8')) {
+                            mediaSegmentCount += 1;
                         }
                     }
                 }
 
-                if (totalDuration > 0) {
+                // 规则：优先 EXTINF 求和；仅当完全没有 EXTINF 时才允许用 TARGETDURATION 估算
+                if (hasExtinf && totalDuration > 0) {
                     duration = formatDuration(totalDuration);
+                } else if (!hasExtinf && targetDuration && mediaSegmentCount > 0) {
+                    duration = formatDuration(targetDuration * mediaSegmentCount);
                 }
             }
 

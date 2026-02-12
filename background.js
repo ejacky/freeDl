@@ -601,6 +601,7 @@ async function downloadM3U8WithStream(segmentUrls, filename, estimatedSize) {
                         if (message.data.type === 'downloadComplete') {
                             chrome.runtime.onMessage.removeListener(messageListener);
                             message.data.message = '合并中，加载即将完成'
+                            message.data.percentage = 99
                             updateDownloadStatus(message.data)
                             // Filter out blobs as they cannot be transferred via chrome messages
                             resolve({ finalBlobUrl: message.data.finalBlobUrl, blobUrls: message.data.blobUrls, totalSize: message.data.totalSize });

@@ -27,6 +27,12 @@ document.addEventListener('DOMContentLoaded', async function () {
     // 初始化过滤复选框
     const filterCheckbox = document.getElementById('filterNoDuration');
 
+    // 检查当前标签页状态
+    const tab = await getActiveTab();
+
+    // 初始化下载参数
+    const videoName = await getDefaultVideoName() || `video_${Date.now()}`;
+
     // 连接进度端口
     connectProgressPort();
 
@@ -428,12 +434,6 @@ document.addEventListener('DOMContentLoaded', async function () {
             progressContainer.classList.remove('hidden');
             showStatus('正在准备下载...', 'info');
 
-            // 检查当前标签页状态
-            const tab = await getActiveTab();
-
-            // 初始化下载参数
-            const videoName = await getDefaultVideoName() || `video_${Date.now()}`;
-
             // 尝试初始化离线存储（如果需要）
             try {
                 const initResponse = await chrome.runtime.sendMessage({
@@ -626,7 +626,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
             const urlText = document.createElement('div');
             urlText.className = 'url-text';
-            urlText.textContent = truncateUrl(url, 60);
+            urlText.textContent = videoName;
             urlText.style.marginBottom = '2px';
             urlTextContainer.appendChild(urlText);
 

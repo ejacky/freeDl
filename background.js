@@ -41,8 +41,10 @@ async function closeOffscreenDocument() {
 }
 
 // ========== URL Detection & Storage ==========
-const detectedUrls = new Map();
+const detectedUrls = new Map();    // tabId → Set<url>
+const pageUrls = new Map();         // tabId → pageUrl
 const URL_STORAGE_KEY = 'detectedUrls';
+const PAGE_STORAGE_KEY = 'pageUrls';
 
 function persistUrls(tabId) {
     if (!detectedUrls.has(tabId)) return;
@@ -52,15 +54,26 @@ function persistUrls(tabId) {
         all[tabId] = urls;
         return chrome.storage.session.set({ [URL_STORAGE_KEY]: all });
     }).catch(() => {});
+    // 同步持久化 pageUrl
+    if (pageUrls.has(tabId)) {
+        chrome.storage.session.get(PAGE_STORAGE_KEY).then(data => {
+            const all = data[PAGE_STORAGE_KEY] || {};
+            all[tabId] = pageUrls.get(tabId);
+            return chrome.storage.session.set({ [PAGE_STORAGE_KEY]: all });
+        }).catch(() => {});
+    }
 }
 
-function addUrl(tabId, url) {
+function addUrl(tabId, url, pageUrl = '') {
     if (tabId <= 0 || !url) return;
     const isFirst = !detectedUrls.has(tabId);
     if (isFirst) {
         detectedUrls.set(tabId, new Set());
     }
     detectedUrls.get(tabId).add(url);
+    if (pageUrl && !pageUrls.has(tabId)) {
+        pageUrls.set(tabId, pageUrl);
+    }
     persistUrls(tabId);
 
     // 首次检测到 m3u8 时点亮扩展图标
@@ -74,12 +87,16 @@ function addUrl(tabId, url) {
 
 async function restoreUrls() {
     try {
-        const data = await chrome.storage.session.get(URL_STORAGE_KEY);
-        const all = data[URL_STORAGE_KEY] || {};
-        for (const [tid, urls] of Object.entries(all)) {
+        const data = await chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]);
+        const urlAll = data[URL_STORAGE_KEY] || {};
+        for (const [tid, urls] of Object.entries(urlAll)) {
             if (Array.isArray(urls) && urls.length > 0) {
                 detectedUrls.set(Number(tid), new Set(urls));
             }
+        }
+        const pageAll = data[PAGE_STORAGE_KEY] || {};
+        for (const [tid, pageUrl] of Object.entries(pageAll)) {
+            pageUrls.set(Number(tid), pageUrl);
         }
     } catch (e) {
         warn('restoreUrls failed:', e);
@@ -97,7 +114,7 @@ function setupWebRequestListener() {
     chrome.webRequest.onBeforeRequest.addListener(
         (details) => {
             if (isM3u8Url(details.url) && details.tabId > 0) {
-                addUrl(details.tabId, details.url);
+                addUrl(details.tabId, details.url, details.initiator || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -107,7 +124,7 @@ function setupWebRequestListener() {
     chrome.webRequest.onBeforeRedirect.addListener(
         (details) => {
             if (isM3u8Url(details.redirectUrl) && details.tabId > 0) {
-                addUrl(details.tabId, details.redirectUrl);
+                addUrl(details.tabId, details.redirectUrl, details.initiator || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -120,7 +137,7 @@ function setupWebRequestListener() {
                 h => h.name.toLowerCase() === 'content-type'
             )?.value;
             if (ct && /mpegurl/i.test(ct) && details.tabId > 0) {
-                addUrl(details.tabId, details.url);
+                addUrl(details.tabId, details.url, details.initiator || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -131,14 +148,39 @@ function setupWebRequestListener() {
 setupWebRequestListener();
 restoreUrls();
 
+// ========== Multi-tab Query ==========
+async function getAllDetectedUrls() {
+    const tabs = [];
+    for (const [tabId, urlSet] of detectedUrls) {
+        if (urlSet.size === 0) continue;
+        tabs.push({
+            tabId: Number(tabId),
+            pageUrl: pageUrls.get(tabId) || '',
+            urls: Array.from(urlSet)
+        });
+    }
+    // 也补一下 session 里有但内存没有的（SW 重启后未访问过的 tab）
+    try {
+        const data = await chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]);
+        const urlAll = data[URL_STORAGE_KEY] || {};
+        const pageAll = data[PAGE_STORAGE_KEY] || {};
+        for (const [tid, urls] of Object.entries(urlAll)) {
+            const id = Number(tid);
+            if (!detectedUrls.has(id) && Array.isArray(urls) && urls.length > 0) {
+                tabs.push({
+                    tabId: id,
+                    pageUrl: pageAll[tid] || '',
+                    urls
+                });
+            }
+        }
+    } catch {}
+    return { success: true, tabs };
+}
+
 // ========== Download State ==========
 let progressPort = null;
-
-let currentDownload = {
-    isActive: false,
-    url: null,
-    tabId: null
-};
+let downloadQueue = []; // [{ taskId, url, tabId, videoName, status: 'active'|'queued', percentage: 0 }]
 
 // ========== Message Handlers ==========
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -177,11 +219,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const targetTab = message.tabId || tabId;
             if (targetTab) {
                 detectedUrls.delete(targetTab);
-                chrome.storage.session.get(URL_STORAGE_KEY).then(data => {
-                    const all = data[URL_STORAGE_KEY] || {};
-                    delete all[targetTab];
-                    return chrome.storage.session.set({ [URL_STORAGE_KEY]: all });
+                pageUrls.delete(targetTab);
+                chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
+                    const urlAll = data[URL_STORAGE_KEY] || {};
+                    const pageAll = data[PAGE_STORAGE_KEY] || {};
+                    delete urlAll[targetTab];
+                    delete pageAll[targetTab];
+                    return chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
                 }).catch(() => {});
+            }
+            sendResponse({ success: true });
+            return true;
+        }
+
+        case 'getAllDetectedUrls':
+            getAllDetectedUrls().then(result => sendResponse(result)).catch(() => sendResponse({ success: true, tabs: [] }));
+            return true;
+
+        case 'deleteDetectedUrl': {
+            const { targetTabId, targetUrl } = message;
+            if (targetTabId && targetUrl && detectedUrls.has(targetTabId)) {
+                detectedUrls.get(targetTabId).delete(targetUrl);
+                if (detectedUrls.get(targetTabId).size === 0) {
+                    detectedUrls.delete(targetTabId);
+                    pageUrls.delete(targetTabId);
+                }
+                persistUrls(targetTabId);
             }
             sendResponse({ success: true });
             return true;
@@ -195,34 +258,71 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'checkDownloadStatus':
             sendResponse({
-                isDownloading: currentDownload.isActive,
-                downloadUrl: currentDownload.url
+                isDownloading: downloadQueue.length > 0,
+                queue: downloadQueue.map(t => ({ taskId: t.taskId, url: t.url, status: t.status, percentage: t.percentage }))
             });
+            return true;
+
+        case 'cancelDownload':
+            cancelDownload(message.taskId)
+                .then(() => sendResponse({ success: true }))
+                .catch(err => sendResponse({ success: false, error: err.message }));
             return true;
     }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
     detectedUrls.delete(tabId);
-    chrome.storage.session.get(URL_STORAGE_KEY).then(data => {
-        const all = data[URL_STORAGE_KEY] || {};
-        if (all[tabId]) {
-            delete all[tabId];
-            return chrome.storage.session.set({ [URL_STORAGE_KEY]: all });
+    pageUrls.delete(tabId);
+    chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
+        const urlAll = data[URL_STORAGE_KEY] || {};
+        const pageAll = data[PAGE_STORAGE_KEY] || {};
+        let changed = false;
+        if (urlAll[tabId]) { delete urlAll[tabId]; changed = true; }
+        if (pageAll[tabId]) { delete pageAll[tabId]; changed = true; }
+        if (changed) {
+            chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
         }
     }).catch(() => {});
 });
 
 // ========== Download Core ==========
+function sendQueueUpdate() {
+    if (!progressPort) return;
+    try {
+        progressPort.postMessage({
+            type: 'queueUpdate',
+            queue: downloadQueue.map(t => ({
+                taskId: t.taskId, url: t.url, status: t.status, percentage: t.percentage
+            }))
+        });
+    } catch {}
+}
+
 async function downloadM3U8Video(m3u8Url, videoName, tabId) {
-    if (currentDownload.isActive) {
-        throw new Error('已有下载任务正在执行，请稍候再试');
+    const taskId = m3u8Url;
+    const activeCount = downloadQueue.filter(t => t.status === 'active').length;
+
+    if (activeCount === 0) {
+        // 无活跃任务，直接启动
+        const task = { taskId, url: m3u8Url, tabId, videoName, status: 'active', percentage: 0 };
+        downloadQueue.push(task);
+        sendQueueUpdate();
+        startActualDownload(task).catch(() => {});
+        return;
     }
 
-    currentDownload = { isActive: true, url: m3u8Url, tabId };
+    // 已有活跃任务，排队
+    const task = { taskId, url: m3u8Url, tabId, videoName, status: 'queued', percentage: 0 };
+    downloadQueue.push(task);
+    sendQueueUpdate();
+}
+
+async function startActualDownload(task) {
+    const { url, videoName, tabId } = task;
 
     try {
-        const response = await fetch(m3u8Url, {
+        const response = await fetch(url, {
             method: 'GET',
             signal: AbortSignal.timeout(30000),
             credentials: 'omit',
@@ -234,27 +334,58 @@ async function downloadM3U8Video(m3u8Url, videoName, tabId) {
         }
 
         const m3u8Content = await response.text();
-        const segmentUrls = parseM3U8(m3u8Content, m3u8Url);
+        const segmentUrls = parseM3U8(m3u8Content, url);
 
         if (segmentUrls.length === 0) {
             throw new Error('M3U8 文件中未找到有效的视频片段');
         }
 
         const filename = `${videoName}.mp4`;
-        await downloadViaOffscreen(segmentUrls, filename);
+        await downloadViaOffscreen(segmentUrls, filename, task);
 
     } catch (error) {
-        warn('Download failed:', error);
-        if (progressPort) {
-            progressPort.postMessage({ type: 'error', error: error.message });
+        if (error.name === 'AbortError' || error.message?.includes('cancelled')) {
+            log('Download cancelled:', url);
+        } else {
+            warn('Download failed:', error);
+            if (progressPort) {
+                progressPort.postMessage({ type: 'error', taskId: task.taskId, error: error.message });
+            }
         }
-        throw error;
     } finally {
-        currentDownload = { isActive: false, url: null, tabId: null };
+        // 移除已完成/失败/取消的任务
+        downloadQueue = downloadQueue.filter(t => t.taskId !== task.taskId);
+        // 启动下一个排队任务
+        const next = downloadQueue.find(t => t.status === 'queued');
+        if (next) {
+            next.status = 'active';
+            next.percentage = 0;
+            sendQueueUpdate();
+            startActualDownload(next).catch(() => {});
+        } else {
+            sendQueueUpdate();
+        }
     }
 }
 
-async function downloadViaOffscreen(segmentUrls, filename) {
+async function cancelDownload(taskId) {
+    const task = downloadQueue.find(t => t.taskId === taskId);
+    if (!task) throw new Error('任务未找到');
+
+    if (task.status === 'queued') {
+        downloadQueue = downloadQueue.filter(t => t.taskId !== taskId);
+        sendQueueUpdate();
+        return;
+    }
+
+    // 活跃任务：通知 offscreen 取消
+    try {
+        await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
+    } catch {}
+    sendQueueUpdate();
+}
+
+async function downloadViaOffscreen(segmentUrls, filename, task) {
     await getOrCreateOffscreenDocument();
 
     const result = await new Promise((resolve, reject) => {
@@ -266,9 +397,21 @@ async function downloadViaOffscreen(segmentUrls, filename) {
             const data = message.data;
             if (data.type === 'downloadComplete') {
                 chrome.runtime.onMessage.removeListener(listener);
+                // 标记完成
+                task.percentage = 100;
+                sendQueueUpdate();
                 resolve(data);
             } else if (data.type === 'progress') {
-                if (progressPort) progressPort.postMessage(data);
+                task.percentage = data.percentage || 0;
+                sendQueueUpdate();
+                if (progressPort) {
+                    progressPort.postMessage({
+                        type: 'progress',
+                        taskId: task.taskId,
+                        percentage: task.percentage,
+                        message: data.message
+                    });
+                }
             } else if (data.type === 'error') {
                 chrome.runtime.onMessage.removeListener(listener);
                 reject(new Error(data.error));

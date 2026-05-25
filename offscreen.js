@@ -3,15 +3,26 @@ const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
+let currentAbortController = null;
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.action) {
         case 'startStreamDownload':
-            handleStreamDownload(message).then(result => {
-                sendResponse({ success: true, result });
-            }).catch(err => {
-                warn('Stream download failed:', err);
-                sendResponse({ success: false, error: err.message });
-            });
+            currentAbortController = new AbortController();
+            handleStreamDownload(message, currentAbortController.signal)
+                .then(result => sendResponse({ success: true, result }))
+                .catch(err => {
+                    warn('Stream download failed:', err);
+                    sendResponse({ success: false, error: err.message });
+                });
+            return true;
+
+        case 'cancelStreamDownload':
+            if (currentAbortController) {
+                currentAbortController.abort();
+                currentAbortController = null;
+            }
+            sendResponse({ success: true });
             return true;
 
         case 'cleanupBlobUrls':
@@ -26,17 +37,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 // ========== Stream Download ==========
-async function handleStreamDownload(options) {
-    const { segments, filename } = options;
+async function handleStreamDownload(options, abortSignal) {
+    const { segments } = options;
     if (!Array.isArray(segments) || segments.length === 0) {
         throw new Error('No video segments provided');
     }
 
     log('Starting stream download:', segments.length, 'segments');
-    return await downloadToBlob(segments);
+    return await downloadToBlob(segments, abortSignal);
 }
 
-async function downloadToBlob(segments) {
+async function downloadToBlob(segments, abortSignal) {
     const BATCH_SIZE = 5;
     const MAX_BLOB_CHUNK = 100 * 1024 * 1024; // 100MB
     const tempBlobs = [];
@@ -46,8 +57,10 @@ async function downloadToBlob(segments) {
     let lastReportedPct = -1;
 
     for (let i = 0; i < segments.length; i += BATCH_SIZE) {
+        if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
         const batch = segments.slice(i, i + BATCH_SIZE);
-        const promises = batch.map((url, idx) => downloadSegment(url, i + idx));
+        const promises = batch.map((url, idx) => downloadSegment(url, i + idx, abortSignal));
         const results = await Promise.allSettled(promises);
 
         for (let j = 0; j < results.length; j++) {
@@ -104,14 +117,21 @@ async function downloadToBlob(segments) {
     };
 }
 
-async function downloadSegment(url, index, retries = 3) {
+async function downloadSegment(url, index, abortSignal, retries = 3) {
     for (let attempt = 1; attempt <= retries; attempt++) {
+        if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
         try {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 30000);
 
+            // 外部取消信号也触发 fetch abort
+            const onExternalAbort = () => controller.abort();
+            abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
             const response = await fetch(url, { signal: controller.signal });
             clearTimeout(timeoutId);
+            abortSignal?.removeEventListener('abort', onExternalAbort);
 
             if (!response.ok) {
                 throw new Error(`HTTP ${response.status}`);
@@ -120,6 +140,7 @@ async function downloadSegment(url, index, retries = 3) {
             if (blob.size === 0) throw new Error('Empty segment');
             return blob;
         } catch (e) {
+            if (e.name === 'AbortError') throw e; // 外部取消，直接抛出，不重试
             if (attempt === retries) {
                 warn(`Segment ${index + 1} failed after ${retries} attempts:`, e.message);
                 return null;

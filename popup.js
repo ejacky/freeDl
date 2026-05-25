@@ -9,19 +9,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     const statusDiv = document.getElementById('status');
     const videoInfoDiv = document.getElementById('videoInfo');
     const videoListDiv = document.getElementById('videoList');
-    const downloadBtn = document.getElementById('downloadBtn');
     const progressContainer = document.getElementById('progressContainer');
     const progressFill = document.getElementById('progressFill');
     const progressText = document.getElementById('progressText');
 
-    let currentVideoUrl = null;
-    let isDownloading = false;
     let progressPort = null;
+    let allItems = []; // { url, duration, isMaster, tabId, pageUrl, status, percentage, dom }
 
     connectProgressPort();
     await detectVideo();
 
-    downloadBtn.addEventListener('click', startDownload);
     document.getElementById('refreshLink').addEventListener('click', (e) => {
         e.preventDefault();
         detectVideo();
@@ -31,21 +28,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     function connectProgressPort() {
         try {
             progressPort = chrome.runtime.connect({ name: 'downloadProgress' });
-            progressPort.onMessage.addListener((msg) => {
-                if (msg.type === 'progress') {
-                    const pct = msg.percentage || 0;
-                    updateProgress(pct, msg.message || `下载中... ${pct}%`);
-                    isDownloading = pct < 100;
-                    if (pct >= 100) {
-                        setTimeout(() => { isDownloading = false; }, 3000);
-                    }
-                } else if (msg.type === 'error') {
-                    showStatus('下载失败: ' + msg.error, 'error');
-                    downloadBtn.disabled = false;
-                    isDownloading = false;
-                    progressContainer.classList.add('hidden');
-                }
-            });
+            progressPort.onMessage.addListener(handleProgressMessage);
             progressPort.onDisconnect.addListener(() => {
                 progressPort = null;
                 setTimeout(() => { if (!progressPort) connectProgressPort(); }, 1000);
@@ -55,59 +38,127 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         chrome.runtime.sendMessage({ action: 'checkDownloadStatus' }, (res) => {
-            if (res?.isDownloading) {
-                showStatus('检测到正在进行的下载，请稍候', 'info');
-                isDownloading = true;
+            if (res?.isDownloading && res.queue) {
+                applyQueueState(res.queue);
             }
         });
+    }
+
+    function handleProgressMessage(msg) {
+        if (msg.type === 'queueUpdate' && msg.queue) {
+            applyQueueState(msg.queue);
+            updateGlobalProgress(msg.queue);
+        } else if (msg.type === 'progress') {
+            const item = allItems.find(i => i.url === msg.taskId);
+            if (item) {
+                item.percentage = msg.percentage || 0;
+                if (msg.percentage >= 100) item.status = 'completed';
+                else if (item.status !== 'active') item.status = 'active';
+                refreshItemDom(item);
+            }
+            updateGlobalBar(msg.percentage, msg.message);
+        } else if (msg.type === 'error') {
+            showStatus('下载失败: ' + msg.error, 'error');
+            if (msg.taskId) updateItemProgress(msg.taskId, 0, '', 'error');
+        }
+    }
+
+    function applyQueueState(queue) {
+        const map = {};
+        queue.forEach(t => { map[t.taskId] = t; });
+
+        // 记录此次更新前处于活跃/排队状态的项
+        const prevInQueue = new Set(
+            allItems.filter(i => i.status === 'active' || i.status === 'queued').map(i => i.url)
+        );
+
+        allItems.forEach(item => {
+            const q = map[item.url];
+            if (q) {
+                // 仍在队列中：同步状态
+                item.status = q.status;
+                item.percentage = q.percentage || 0;
+            } else if (prevInQueue.has(item.url)) {
+                // 从队列中消失 → 完成（进度到100）或取消/出错
+                item.status = item.percentage >= 100 ? 'completed' : 'idle';
+                if (item.status === 'idle') item.percentage = 0;
+            }
+            refreshItemDom(item);
+        });
+    }
+
+    function updateItemProgress(taskId, pct, msg, statusOverride) {
+        const item = allItems.find(i => i.url === taskId);
+        if (!item) return;
+        if (statusOverride) item.status = statusOverride;
+        item.percentage = pct || 0;
+        refreshItemDom(item);
+    }
+
+    function updateGlobalProgress(queue) {
+        const active = queue.find(t => t.status === 'active');
+        if (active) {
+            updateGlobalBar(active.percentage || 0);
+        } else {
+            progressContainer.classList.add('hidden');
+        }
+    }
+
+    function updateGlobalBar(pct, msg) {
+        if (pct > 0) {
+            progressContainer.classList.remove('hidden');
+            progressFill.style.width = `${pct}%`;
+            progressText.textContent = msg || `下载中... ${Math.round(pct)}%`;
+            document.getElementById('progressPercentage').textContent = `${Math.round(pct)}%`;
+            if (pct >= 100) {
+                setTimeout(() => progressContainer.classList.add('hidden'), 3000);
+            }
+        }
     }
 
     // ========== Video Detection ==========
     async function detectVideo() {
         showStatus('正在检测页面中的视频...', 'info');
+        allItems = [];
         try {
-            const tab = await getActiveTab();
-            const cached = await getCachedUrls(tab.id);
-
-            if (cached.length > 0) {
-                const videos = await validateUrls(cached);
-                processResult(videos);
+            const res = await chrome.runtime.sendMessage({ action: 'getAllDetectedUrls' });
+            if (!res?.success || !res.tabs?.length) {
+                showStatus('未检测到视频链接', 'error');
                 return;
             }
 
-            await ensureContentScript(tab.id);
-            const response = await chrome.tabs.sendMessage(tab.id, { action: 'detectVideo' });
-            if (response?.success && Array.isArray(response.videos)) {
-                const videos = await validateUrls(response.videos);
-                processResult(videos);
-            } else {
-                showStatus('未检测到视频链接', 'error');
+            // 收集所有 tab 的 URL 并验证
+            const flat = [];
+            for (const tab of res.tabs) {
+                for (const url of tab.urls) {
+                    flat.push({ url, tabId: tab.tabId, pageUrl: tab.pageUrl });
+                }
             }
+
+            const validated = await validateUrls(flat.map(f => f.url));
+            // 映射回 tab 信息
+            const result = [];
+            for (const v of validated) {
+                const src = flat.find(f => f.url === v.url);
+                result.push({
+                    ...v,
+                    tabId: src?.tabId || 0,
+                    pageUrl: src?.pageUrl || '',
+                    status: 'idle',
+                    percentage: 0
+                });
+            }
+
+            if (result.length === 0) {
+                showStatus('未检测到有效的视频链接', 'error');
+                return;
+            }
+
+            allItems = result;
+            showAllVideos(result);
+            showStatus(`找到 ${result.length} 条视频链接`, 'success');
         } catch (e) {
             showStatus('检测视频失败: ' + e.message, 'error');
-        }
-    }
-
-    async function getActiveTab() {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tabs[0]?.id) throw new Error('未找到活动标签页');
-        return tabs[0];
-    }
-
-    async function getCachedUrls(tabId) {
-        try {
-            const data = await chrome.storage.session.get(URL_STORAGE_KEY);
-            return data[URL_STORAGE_KEY]?.[tabId] || [];
-        } catch {
-            return [];
-        }
-    }
-
-    async function ensureContentScript(tabId) {
-        try {
-            await chrome.tabs.sendMessage(tabId, { action: 'ping' });
-        } catch {
-            await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
         }
     }
 
@@ -127,16 +178,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
 
-        // 合并主播放列表与其子流：若子流已在列表中，隐藏主播放列表
+        // 合并主播放列表与其子流
         const masters = results.filter(r => r.isMaster);
         const streams = results.filter(r => !r.isMaster);
-
         for (const master of masters) {
             const matched = streams.some(s => {
                 const base = s.url.split('/').pop();
                 return master.variantNames.includes(base);
             });
-            // 有匹配子流 → 移除主播放列表（子流有时长更实用）
             if (matched) {
                 const idx = results.indexOf(master);
                 if (idx >= 0) results.splice(idx, 1);
@@ -158,9 +207,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const hasVariants = lines.some(l => l.includes('#EXT-X-STREAM-INF:') || (l.includes('.m3u8') && !l.startsWith('#')));
             if (!hasSegments && !hasVariants) return { valid: false };
 
-            // 主播放列表：只有子流引用，没有直接 ts 分段
             const isMaster = hasVariants && !hasSegments;
-            // 提取主播放列表中引用的子流文件名（用于后续分组匹配）
             const variantNames = isMaster ? lines
                 .filter(l => !l.startsWith('#') && l.includes('.m3u8'))
                 .map(l => l.split('/').pop()) : [];
@@ -187,138 +234,208 @@ document.addEventListener('DOMContentLoaded', async () => {
         const h = Math.floor(sec / 3600);
         const m = Math.floor((sec % 3600) / 60);
         const s = Math.floor(sec % 60);
-        if (h > 0) return `${h}:${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}`;
-        return `${m}:${s.toString().padStart(2,'0')}`;
+        if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+        return `${m}:${s.toString().padStart(2, '0')}`;
     }
 
-    // ========== UI Update ==========
-    function processResult(videos) {
-        if (videos.length === 0) {
-            showStatus('未检测到有效的视频链接', 'error');
+    // ========== UI Rendering ==========
+    function showAllVideos(items) {
+        videoListDiv.innerHTML = '';
+        document.getElementById('videoCountText').textContent = `共 ${items.length} 条`;
+
+        // 按来源分组
+        const groups = {};
+        items.forEach(item => {
+            const key = item.pageUrl || `tab:${item.tabId}`;
+            if (!groups[key]) groups[key] = { pageUrl: item.pageUrl || key, items: [] };
+            groups[key].items.push(item);
+        });
+
+        let globalIndex = 0;
+        for (const [key, group] of Object.entries(groups)) {
+            // 来源标签
+            const sourceLabel = document.createElement('div');
+            sourceLabel.className = 'source-label';
+            sourceLabel.title = group.pageUrl;
+            const domain = extractDomain(group.pageUrl);
+            sourceLabel.innerHTML = `<span class="source-icon">📄</span> ${domain}`;
+            videoListDiv.appendChild(sourceLabel);
+
+            // 创建列表
+            const list = document.createElement('div');
+            list.className = 'url-list';
+
+            group.items.forEach(item => {
+                globalIndex++;
+                const el = createItemDom(item, globalIndex);
+                item.dom = el;
+                list.appendChild(el);
+            });
+
+            videoListDiv.appendChild(list);
+        }
+
+        videoInfoDiv.classList.remove('hidden');
+    }
+
+    function createItemDom(item, index) {
+        const el = document.createElement('div');
+        el.className = 'url-item';
+        el.dataset.url = item.url;
+        el.dataset.tabId = item.tabId;
+
+        el.innerHTML = `
+            <div class="item-top">
+                <span class="url-number">${index}.</span>
+                <div class="url-text-container">
+                    <div class="url-text">${truncateUrl(item.url, 50)}</div>
+                    <div class="item-meta">
+                        ${item.duration !== '未知' ? `<span class="video-duration">时长: ${item.duration}</span>` : ''}
+                        <span class="item-status ${item.status}"></span>
+                    </div>
+                </div>
+                <div class="item-actions">
+                    <button class="btn-item btn-dl" title="下载">⬇</button>
+                    <button class="btn-item btn-del" title="删除">✕</button>
+                </div>
+            </div>
+        `;
+
+        // 事件绑定
+        el.querySelector('.btn-dl').addEventListener('click', (e) => {
+            e.stopPropagation();
+            startDownload(item);
+        });
+        el.querySelector('.btn-del').addEventListener('click', (e) => {
+            e.stopPropagation();
+            deleteUrl(item);
+        });
+
+        return el;
+    }
+
+    function refreshItemDom(item) {
+        const el = item.dom;
+        if (!el) return;
+
+        // 状态文本
+        const statusEl = el.querySelector('.item-status');
+        if (statusEl) {
+            statusEl.className = 'item-status ' + item.status;
+            statusEl.textContent = statusLabel(item);
+        }
+
+        // 按钮状态（活跃/排队中 → ⏹取消，其他 → ⬇下载）
+        const dlBtn = el.querySelector('.btn-dl');
+        if (dlBtn) {
+            if (item.status === 'active' || item.status === 'queued') {
+                dlBtn.textContent = '⏹';
+                dlBtn.title = '取消';
+            } else {
+                dlBtn.textContent = '⬇';
+                dlBtn.title = '下载';
+            }
+        }
+    }
+
+    function statusLabel(item) {
+        switch (item.status) {
+            case 'active': return `下载中 ${item.percentage}%`;
+            case 'queued': {
+                const pos = allItems.filter(i => i.status === 'queued' && i.url !== item.url).length + 1;
+                return `排队中 #${pos}`;
+            }
+            case 'completed': return '已完成 ✓';
+            case 'error': return '下载失败';
+            default: return '';
+        }
+    }
+
+    // ========== Actions ==========
+    async function startDownload(item) {
+        // 取消正在下载或排队的任务
+        if (item.status === 'active' || item.status === 'queued') {
+            try {
+                await chrome.runtime.sendMessage({ action: 'cancelDownload', taskId: item.url });
+                showStatus('已取消下载', 'info');
+                // 状态由 queueUpdate 自动复位，不做手动修改避免竞态
+            } catch {}
             return;
         }
 
-        showAllVideos(videos);
+        try {
+            const tabId = item.tabId || (await getActiveTab()).id;
+            const videoName = await getDefaultVideoName(tabId);
 
-        const preferred = videos.find(v => v.url.includes('.m3u8')) || videos[0];
-        currentVideoUrl = preferred.url;
-        showStatus('找到视频链接！', 'success');
-        downloadBtn.disabled = false;
-    }
-
-    function showAllVideos(videos) {
-        videoListDiv.innerHTML = '';
-        document.getElementById('videoCountText').textContent = `共 ${videos.length} 条`;
-
-        const list = document.createElement('div');
-        list.className = 'url-list';
-
-        videos.forEach((video, index) => {
-            const item = document.createElement('div');
-            item.className = 'url-item' + (index === 0 ? ' selected' : '');
-            item.dataset.url = video.url;
-            item.innerHTML = `
-                <span class="url-number">${index + 1}.</span>
-                <div class="url-text-container" style="flex:1">
-                    <div class="url-text">${truncateUrl(video.url, 60)}</div>
-                    ${video.duration !== '未知' ? `<div class="video-duration">时长: ${video.duration}</div>` : ''}
-                </div>
-                <span class="url-type">${video.url.includes('.m3u8') ? 'm3u8' : '其他'}</span>
-            `;
-            item.addEventListener('click', () => {
-                currentVideoUrl = video.url;
-                list.querySelectorAll('.url-item').forEach(el => el.classList.remove('selected'));
-                item.classList.add('selected');
-                showStatus(`已选择视频 #${index + 1}${video.duration !== '未知' ? ` (${video.duration})` : ''}`, 'success');
+            const res = await chrome.runtime.sendMessage({
+                action: 'downloadM3U8',
+                m3u8Url: item.url,
+                videoName,
+                tabId
             });
-            list.appendChild(item);
-        });
 
-        videoInfoDiv.classList.remove('hidden');
-        videoInfoDiv.appendChild(list);
+            if (!res?.success) {
+                item.status = 'error';
+                refreshItemDom(item);
+                showStatus('下载失败: ' + (res?.error || '未知错误'), 'error');
+            } else {
+                showStatus('下载已加入队列', 'success');
+                // 状态由 background 的 queueUpdate 确认后设置
+            }
+        } catch (e) {
+            item.status = 'error';
+            refreshItemDom(item);
+            showStatus('启动下载失败: ' + e.message, 'error');
+        }
     }
 
+    async function deleteUrl(item) {
+        try {
+            await chrome.runtime.sendMessage({
+                action: 'deleteDetectedUrl',
+                targetTabId: item.tabId,
+                targetUrl: item.url
+            });
+            // 从列表中移除
+            allItems = allItems.filter(i => i.url !== item.url);
+            if (item.dom) item.dom.remove();
+            document.getElementById('videoCountText').textContent = `共 ${allItems.length} 条`;
+            if (allItems.length === 0) {
+                showStatus('已清空所有视频链接', 'info');
+            }
+        } catch {}
+    }
+
+    async function getActiveTab() {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tabs[0]?.id) throw new Error('未找到活动标签页');
+        return tabs[0];
+    }
+
+    async function getDefaultVideoName(tabId) {
+        // 先尝试通过 tabId 查标签页标题
+        try {
+            const tab = await chrome.tabs.get(tabId);
+            if (tab?.title?.trim()) return sanitizeFileName(tab.title.trim());
+        } catch {}
+
+        try {
+            const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+            if (tabs[0]?.title?.trim()) return sanitizeFileName(tabs[0].title.trim());
+        } catch {}
+
+        return `video_${Date.now()}`;
+    }
+
+    // ========== Helpers ==========
     function showStatus(msg, type) {
         statusDiv.textContent = msg;
         statusDiv.className = `status ${type}`;
         statusDiv.classList.remove('hidden');
     }
 
-    function updateProgress(pct, text) {
-        if (!isDownloading || pct < 0 || pct > 100) return;
-        progressFill.style.width = `${pct}%`;
-        progressText.textContent = text;
-        document.getElementById('progressPercentage').textContent = `${Math.round(pct)}%`;
-        if (pct === 100) {
-            showStatus('下载完成！', 'success');
-            downloadBtn.disabled = false;
-            isDownloading = false;
-            setTimeout(() => progressContainer.classList.add('hidden'), 3000);
-        }
-    }
-
-    // ========== Download ==========
-    async function startDownload() {
-        if (!currentVideoUrl) {
-            showStatus('没有可下载的视频链接', 'error');
-            return;
-        }
-        if (isDownloading) {
-            showStatus('当前已有下载任务在进行中', 'warning');
-            return;
-        }
-
-        try {
-            isDownloading = true;
-            downloadBtn.disabled = true;
-            progressContainer.classList.remove('hidden');
-            showStatus('正在准备下载...', 'info');
-
-            const tab = await getActiveTab();
-            const videoName = await getDefaultVideoName(tab);
-
-            const res = await chrome.runtime.sendMessage({
-                action: 'downloadM3U8',
-                m3u8Url: currentVideoUrl,
-                videoName,
-                tabId: tab.id
-            });
-
-            if (!res?.success) {
-                throw new Error(res?.error || '下载启动失败');
-            }
-            showStatus('下载已开始', 'success');
-        } catch (e) {
-            showStatus('启动下载失败: ' + e.message, 'error');
-            downloadBtn.disabled = false;
-            isDownloading = false;
-            progressContainer.classList.add('hidden');
-        }
-    }
-
-    async function getDefaultVideoName(tab) {
-        const title = (tab.title || '').trim();
-        if (title) return sanitizeFileName(title);
-
-        try {
-            const [{ result }] = await chrome.scripting.executeScript({
-                target: { tabId: tab.id },
-                func: () => {
-                    const by = (attr, val) => document.querySelector(`meta[${attr}="${val}"]`);
-                    const get = (el) => el?.getAttribute('content')?.trim() || '';
-                    const candidates = [
-                        document.title?.trim(),
-                        get(by('property', 'og:title')),
-                        get(by('name', 'twitter:title')),
-                        get(by('name', 'title'))
-                    ];
-                    return candidates.find(Boolean) || '';
-                }
-            });
-            if (result) return sanitizeFileName(result);
-        } catch {}
-
-        return `video_${Date.now()}`;
+    function extractDomain(url) {
+        try { return new URL(url).hostname; } catch { return url; }
     }
 });
 

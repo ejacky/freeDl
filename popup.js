@@ -118,9 +118,31 @@ document.addEventListener('DOMContentLoaded', async () => {
         for (const url of unique) {
             const info = await validateM3u8(url);
             if (info.valid) {
-                results.push({ url, duration: info.duration || '未知' });
+                results.push({
+                    url,
+                    duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
+                    isMaster: info.isMaster,
+                    variantNames: info.variantNames
+                });
             }
         }
+
+        // 合并主播放列表与其子流：若子流已在列表中，隐藏主播放列表
+        const masters = results.filter(r => r.isMaster);
+        const streams = results.filter(r => !r.isMaster);
+
+        for (const master of masters) {
+            const matched = streams.some(s => {
+                const base = s.url.split('/').pop();
+                return master.variantNames.includes(base);
+            });
+            // 有匹配子流 → 移除主播放列表（子流有时长更实用）
+            if (matched) {
+                const idx = results.indexOf(master);
+                if (idx >= 0) results.splice(idx, 1);
+            }
+        }
+
         return results;
     }
 
@@ -136,8 +158,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             const hasVariants = lines.some(l => l.includes('#EXT-X-STREAM-INF:') || (l.includes('.m3u8') && !l.startsWith('#')));
             if (!hasSegments && !hasVariants) return { valid: false };
 
+            // 主播放列表：只有子流引用，没有直接 ts 分段
+            const isMaster = hasVariants && !hasSegments;
+            // 提取主播放列表中引用的子流文件名（用于后续分组匹配）
+            const variantNames = isMaster ? lines
+                .filter(l => !l.startsWith('#') && l.includes('.m3u8'))
+                .map(l => l.split('/').pop()) : [];
+
             const duration = parseDuration(lines);
-            return { valid: true, duration };
+            return { valid: true, duration, isMaster, variantNames };
         } catch {
             return { valid: false };
         }

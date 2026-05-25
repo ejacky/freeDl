@@ -56,11 +56,20 @@ function persistUrls(tabId) {
 
 function addUrl(tabId, url) {
     if (tabId <= 0 || !url) return;
-    if (!detectedUrls.has(tabId)) {
+    const isFirst = !detectedUrls.has(tabId);
+    if (isFirst) {
         detectedUrls.set(tabId, new Set());
     }
     detectedUrls.get(tabId).add(url);
     persistUrls(tabId);
+
+    // 首次检测到 m3u8 时点亮扩展图标
+    if (isFirst) {
+        chrome.action.setIcon({
+            tabId,
+            path: { 16: 'icons/icon-16-up.png' }
+        }).catch(() => {});
+    }
 }
 
 async function restoreUrls() {

@@ -301,7 +301,7 @@ function mergeTab(tabId, incoming) {
 async function restoreUrls() {
     try {
         const data = await chrome.storage.session.get(KEYS.VIDEOS);
-        const saved = data[KEYS.VIDEOS];
+        const saved = /** @type {any} */ (data[KEYS.VIDEOS]);
         if (!saved || !saved.tabs) return;
 
         for (const [tid, tab] of Object.entries(saved.tabs)) {
@@ -353,7 +353,7 @@ function isM3u8Url(url) {
 }
 
 function setupWebRequestListener() {
-    chrome.webRequest.onBeforeRequest.addListener(
+    /** @type {any} */ (chrome.webRequest.onBeforeRequest).addListener(
         (details) => {
             if (details.type === 'main_frame' && details.tabId > 0) {
                 // 导航不再清空检测结果（跨站也要保留），只更新来源与「谁在播」
@@ -369,7 +369,7 @@ function setupWebRequestListener() {
             noteRecentMedia(details.tabId, details.url, captured);
             if (captured && details.tabId > 0) {
                 addUrl(details.tabId, details.url, details.initiator || '',
-                    details.documentId || '', details.documentUrl || '');
+                    details.documentId || '', /** @type {any} */ (details).documentUrl || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -386,7 +386,7 @@ function setupWebRequestListener() {
         []
     );
 
-    chrome.webRequest.onHeadersReceived.addListener(
+    /** @type {any} */ (chrome.webRequest.onHeadersReceived).addListener(
         (details) => {
             const ct = details.responseHeaders?.find(
                 h => h.name.toLowerCase() === 'content-type'
@@ -525,7 +525,7 @@ function persistQueue() {
 async function restoreQueue() {
     try {
         const data = await chrome.storage.session.get(KEYS.QUEUE);
-        const saved = Array.isArray(data[KEYS.QUEUE]) ? data[KEYS.QUEUE] : [];
+        const saved = Array.isArray(data[KEYS.QUEUE]) ? /** @type {any[]} */ (data[KEYS.QUEUE]) : [];
         const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling' || t.status === 'saving');
         if (orphan) {
             // 被 SW 生命周期打断，不是用户的错，不该记成「下载失败」

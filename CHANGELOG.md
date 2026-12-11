@@ -1,5 +1,31 @@
 # Changelog
 
+## [2026-12-11] — 类型护栏（阶段 1，不改运行时代码）
+
+### 加了什么
+- `tsconfig.json`：`allowJs` + `checkJs` + `noEmit` + `moduleDetection: force`，类型来自 `@types/chrome`
+- `types/globals.d.ts`：声明 `importScripts` 与 5 个共享模块的全局（`FreeDlMsg/Keys/Base64/Url/Media/M3u8`），
+  这样 tsc 才能区分"已知全局"和"漏声明的自由变量"
+- `package.json`：`pretest` 先跑 `tsc --noEmit`，`npm test` 从此自带类型检查
+
+### 修了什么（都是类型问题，无运行时改动）
+- `chrome.storage.*` 返回 `unknown` → 在读取处显式收窄
+- webRequest 监听器签名与阻塞重载不匹配 → 对 API 对象收窄
+- `detail.documentUrl` 在 `@types/chrome` 里未声明 → 局部收窄
+- `crypto.subtle.importKey` 重载不匹配 → 对 `subtle` 收窄
+- `takeLastError` 的返回值显式标注
+
+### 守卫已验证
+故意在 `showAllVideos` 里插入 `const probe = key;`：
+```
+popup.js(566,23): error TS2552: Cannot find name 'key'. Did you mean 'KEYS'?
+```
+—— 正是之前那条「检测视频失败: key is not defined」的同类错误，现在在提交前就能拦住。
+
+基线：**48 个类型错误 → 0**，80 个用例仍全绿。
+
+---
+
 ## [2026-12-11] — 存储键收敛、删兼容代码、修「清除记录复活」 (v1.3.0)
 
 ### 存储

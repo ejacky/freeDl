@@ -227,7 +227,7 @@ async function decryptBytes(bytes, keyBase64, ivHex) {
 
     let key = cryptoKeyCache.get(keyBase64);
     if (!key) {
-        key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
+        key = await /** @type {any} */ (crypto.subtle).importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
         cryptoKeyCache.set(keyBase64, key);
     }
 

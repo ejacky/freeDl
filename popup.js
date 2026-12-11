@@ -466,9 +466,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // 后台下载失败时写入的最近一次错误（popup 关着也能看到）
+    /** @returns {Promise<{error?: string, at?: number}|null>} */
     async function takeLastError() {
         try {
-            const { [KEYS.LAST_ERROR]: lastError } = await chrome.storage.session.get(KEYS.LAST_ERROR);
+            const data = await chrome.storage.session.get(KEYS.LAST_ERROR);
+            const lastError = /** @type {{error?: string, at?: number}|null} */ (data[KEYS.LAST_ERROR]);
             if (!lastError) return null;
             await chrome.storage.session.remove(KEYS.LAST_ERROR);
             const fresh = Date.now() - (lastError.at || 0) < 10 * 60 * 1000;

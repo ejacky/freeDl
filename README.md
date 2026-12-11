@@ -105,6 +105,14 @@ webRequest 捕获 URL → popup 列出 → 点下载
 node --test test/            # 或 npm test
 ```
 
+`npm test` 会先跑 `tsc --noEmit`（类型检查），再跑单元测试 —— 未声明的变量、`unknown` 属性访问这类问题在提交前就会被拦下。
+
+首次需要装开发依赖（只用于检查与测试，不进扩展包）：
+
+```
+npm ci        # 或 npm install
+```
+
 测试在 Node 里用 `chrome` stub 加载 `background.js`，覆盖解析、主播放列表、分片失败、取消推进队列、代理路径与重复入队。
 
 ### 调试日志

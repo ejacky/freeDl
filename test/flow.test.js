@@ -174,6 +174,25 @@ test('分片活动按视频 ID 记录，能区分正在播放与预加载', asyn
     assert.ok(tab.activity['2130630582094995456'] > tab.activity['2128124366475202560']);
 });
 
+test('重复入队返回 alreadyQueued，不再当成失败', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'hang';
+
+    const url = 'https://cdn.example.com/v/index.m3u8';
+    const first = await h.emitMessage({ action: 'downloadM3U8', m3u8Url: url, videoName: 'a', tabId: 7 });
+    assert.equal(first.success, true);
+
+    // 换 token（同路径）应被识别为同一个视频
+    const second = await h.emitMessage({ action: 'downloadM3U8', m3u8Url: `${url}?token=abc`, videoName: 'a', tabId: 7 });
+    assert.equal(second.success, true);
+    assert.equal(second.alreadyQueued, true);
+    assert.equal(h.bg.getQueue().length, 1);
+
+    if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
+});
+
 test('整页导航会清掉该标签页之前的检测结果，SPA 请求不会', async () => {
     const h = createHarness();
     await h.ready;

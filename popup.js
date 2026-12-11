@@ -17,6 +17,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     let allItems = []; // { url, duration, isMaster, tabId, pageUrl, status, percentage, dom }
     let currentVideoUrl = null;   // 「正在看的」那个视频
     let showAllMode = false;      // 默认只看当前视频
+    let queueList = [];           // 最近一次队列快照
+    let queueByKey = new Map();   // mediaKey → 队列任务
 
     connectProgressPort();
     await detectVideo();
@@ -81,54 +83,59 @@ document.addEventListener('DOMContentLoaded', async () => {
             applyQueueState(msg.queue);
             updateGlobalProgress(msg.queue);
         } else if (msg.type === 'progress') {
-            const item = allItems.find(i => i.url === msg.url);
+            // 只更新百分比，状态一律由 resolveStatus 决定
+            const item = findItemByKey(msg.mediaKey);
             if (item) {
                 item.percentage = msg.percentage || 0;
-                if (msg.percentage >= 100) item.status = 'completed';
-                else if (item.status !== 'active') item.status = 'active';
                 refreshItemDom(item);
             }
             updateGlobalBar(msg.percentage, msg.message);
+        } else if (msg.type === 'taskFinished') {
+            applyTaskOutcome(msg);
         } else if (msg.type === 'error') {
+            // 兜底：没有走到 taskFinished 的异常（例如 offscreen 未捕获错误）
             showStatus('下载失败: ' + msg.error, 'error');
-            if (msg.url) updateItemProgress(msg.url, 0, '', 'error');
         }
     }
 
-    function applyQueueState(queue) {
-        // taskId 现在是「url#序号」的唯一值，UI 侧仍按 url 归并
-        const map = {};
-        queue.forEach(t => { map[t.url] = t; });
-
-        // 记录此次更新前处于活跃/排队状态的项
-        const prevInQueue = new Set(
-            allItems
-                .filter(i => i.status === 'active' || i.status === 'queued' || i.status === 'cancelling')
-                .map(i => i.url)
-        );
-
-        allItems.forEach(item => {
-            const q = map[item.url];
-            if (q) {
-                // 仍在队列中：同步状态
-                item.taskId = q.taskId;
-                item.status = q.status;
-                item.percentage = q.percentage || 0;
-            } else if (prevInQueue.has(item.url)) {
-                // 从队列中消失 → 完成（进度到100）或取消/出错
-                item.status = item.percentage >= 100 ? 'completed' : 'idle';
-                if (item.status === 'idle') item.percentage = 0;
-            }
-            refreshItemDom(item);
-        });
+    function findItemByKey(mediaKey) {
+        if (!mediaKey) return null;
+        return allItems.find(i => i.mediaKey === mediaKey) || null;
     }
 
-    function updateItemProgress(taskId, pct, msg, statusOverride) {
-        const item = allItems.find(i => i.url === taskId);
+    // 后台发来的显式终态，不再靠百分比猜
+    function applyTaskOutcome(msg) {
+        const item = findItemByKey(msg.mediaKey);
         if (!item) return;
-        if (statusOverride) item.status = statusOverride;
-        item.percentage = pct || 0;
+
+        const next = nextBaseStatus(item.baseStatus, msg.outcome, msg.error);
+        item.baseStatus = next.baseStatus;
+        item.errorMessage = next.errorMessage;
+
+        if (msg.live) item.live = true;
+        if (msg.filename) item.filename = msg.filename;
+        item.status = resolveStatus(item, queueByKey);
         refreshItemDom(item);
+    }
+
+    function applyQueueState(queue) {
+        queueList = Array.isArray(queue) ? queue : [];
+        queueByKey = new Map();
+        for (const t of queueList) {
+            if (t.mediaKey) queueByKey.set(t.mediaKey, t);
+        }
+
+        for (const item of allItems) {
+            const q = queueByKey.get(item.mediaKey);
+            if (q) {
+                item.taskId = q.taskId;
+                item.percentage = q.percentage || 0;
+            } else {
+                item.percentage = item.baseStatus === 'downloaded' ? 100 : 0;
+            }
+            item.status = resolveStatus(item, queueByKey);
+            refreshItemDom(item);
+        }
     }
 
     function updateGlobalProgress(queue) {
@@ -178,7 +185,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             const videos = await collectVideos(flat);
             const result = videos.map(v => ({
                 ...v,
-                status: 'idle',
+                mediaKey: mediaKeyFor(v.url),
+                baseStatus: 'available',
+                status: 'available',
+                errorMessage: '',
                 percentage: 0,
                 // 分片还在被请求的时间：判断「哪个视频正在看」
                 lastActivity: (activityByTab.get(v.tabId) || {})[idToken(v.url)] || 0
@@ -305,7 +315,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     <div class="item-meta">
                         ${item.duration !== '未知' ? `<span class="video-duration">时长: ${item.duration}</span>` : ''}
                         ${resolutionLabel(item.url) ? `<span class="video-duration">${resolutionLabel(item.url)}</span>` : ''}
-                        <span class="item-status ${item.status}"></span>
+                        <span class="item-status ${item.status}">${escapeHtml(statusLabel(item, queueList))}</span>
                         ${item.needsProxy ? '<span class="proxy-tag" title="扩展直连被拒，下载时会改走页面上下文">受限</span>' : ''}
                         ${item.hasSeparateAudio ? '<span class="audio-tag" title="该源把音轨单独提供，下载结果为无声视频">音轨分离</span>' : ''}
                     </div>
@@ -334,49 +344,43 @@ document.addEventListener('DOMContentLoaded', async () => {
         const el = item.dom;
         if (!el) return;
 
-        // 状态文本
+        el.dataset.status = item.status;
+
         const statusEl = el.querySelector('.item-status');
         if (statusEl) {
             statusEl.className = 'item-status ' + item.status;
-            statusEl.textContent = statusLabel(item);
+            statusEl.textContent = statusLabel(item, queueList);
         }
 
-        // 按钮状态（活跃/排队中 → ⏹取消，其他 → ⬇下载）
+        // 按钮：在途 → 取消；已下载 → 重新下载；暂不支持 → 禁用
         const dlBtn = el.querySelector('.btn-dl');
         if (dlBtn) {
-            if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
+            const inFlight = item.status === 'active' || item.status === 'queued' || item.status === 'cancelling';
+            if (inFlight) {
                 dlBtn.textContent = '⏹';
                 dlBtn.title = '取消';
             } else {
                 dlBtn.textContent = '⬇';
-                dlBtn.title = '下载';
+                dlBtn.title = item.status === 'downloaded' ? '重新下载' : '下载';
             }
-        }
-    }
-
-    function statusLabel(item) {
-        switch (item.status) {
-            case 'active': return `下载中 ${item.percentage}%`;
-            case 'queued': {
-                const pos = allItems.filter(i => i.status === 'queued' && i.url !== item.url).length + 1;
-                return `排队中 #${pos}`;
-            }
-            case 'cancelling': return '取消中…';
-            case 'completed': return '已完成 ✓';
-            case 'error': return '下载失败';
-            default: return '';
+            dlBtn.disabled = item.status === 'unsupported' || item.status === 'saving';
         }
     }
 
     // ========== Actions ==========
     async function startDownload(item) {
-        // 取消正在下载、排队或取消中的任务
+        if (item.status === 'unsupported') {
+            showStatus('该视频暂不支持下载（加密流或 BYTERANGE 清单）', 'error');
+            return;
+        }
+
+        // 在途任务 → 取消
         if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
-            try {
-                await chrome.runtime.sendMessage({ action: 'cancelDownload', taskId: item.taskId || item.url });
-                showStatus('已取消下载', 'info');
-                // 状态由 queueUpdate 自动复位，不做手动修改避免竞态
-            } catch {}
+            const res = await chrome.runtime
+                .sendMessage({ action: 'cancelDownload', taskId: item.taskId || item.url })
+                .catch(() => null);
+            if (res?.success === false) showStatus(res.error || '取消失败', 'error');
+            else showStatus('已取消下载', 'info');
             return;
         }
 
@@ -392,16 +396,23 @@ document.addEventListener('DOMContentLoaded', async () => {
                 tabId
             });
 
+            if (res?.alreadyQueued) {
+                showStatus('该视频已在下载队列中', 'info');
+                return;
+            }
             if (!res?.success) {
-                item.status = 'error';
+                item.baseStatus = 'failed';
+                item.errorMessage = res?.error || '未知错误';
+                item.status = resolveStatus(item, queueByKey);
                 refreshItemDom(item);
-                showStatus('下载失败: ' + (res?.error || '未知错误'), 'error');
+                showStatus('下载失败: ' + item.errorMessage, 'error');
             } else {
                 showStatus('下载已加入队列', 'success');
-                // 状态由 background 的 queueUpdate 确认后设置
             }
         } catch (e) {
-            item.status = 'error';
+            item.baseStatus = 'failed';
+            item.errorMessage = e.message;
+            item.status = resolveStatus(item, queueByKey);
             refreshItemDom(item);
             showStatus('启动下载失败: ' + e.message, 'error');
         }
@@ -598,8 +609,51 @@ function groupKeyFor(url) {
     return FreeDlMedia.mediaKeyFor(url);
 }
 
+function mediaKeyFor(url) {
+    return FreeDlMedia.mediaKeyFor(url);
+}
+
 function idToken(url) {
     return FreeDlMedia.idToken(url);
+}
+
+// 状态优先级：暂不支持 > 保存中 > 下载中 > 排队中 > 取消中 > 中断 > 失败 > 已下载 > 可下载
+function resolveStatus(item, queueByKey) {
+    if (item.unsupported) return 'unsupported';
+    const q = (queueByKey && item.mediaKey) ? queueByKey.get(item.mediaKey) : null;
+    if (q) {
+        if (q.status === 'saving') return 'saving';
+        if (q.status === 'active') return 'active';
+        if (q.status === 'queued') return 'queued';
+        if (q.status === 'cancelling') return 'cancelling';
+    }
+    return item.baseStatus || 'available';
+}
+
+function statusLabel(item, queue) {
+    switch (item.status) {
+        case 'unsupported': return '暂不支持';
+        case 'saving': return '正在保存…';
+        case 'active': return `下载中 ${item.percentage || 0}%`;
+        case 'queued': {
+            const queued = (queue || []).filter(t => t.status === 'queued');
+            const idx = queued.findIndex(t => t.mediaKey === item.mediaKey);
+            return idx >= 0 ? `排队中 #${idx + 1}` : '排队中';
+        }
+        case 'cancelling': return '取消中…';
+        case 'interrupted': return '已中断';
+        case 'failed': return '下载失败';
+        case 'downloaded': return '已下载';
+        default: return '可下载';
+    }
+}
+
+// 终态 → 新的 baseStatus。取消不改变原有底色
+function nextBaseStatus(currentBase, outcome, error) {
+    if (outcome === 'downloaded') return { baseStatus: 'downloaded', errorMessage: '' };
+    if (outcome === 'failed') return { baseStatus: 'failed', errorMessage: error || '' };
+    if (outcome === 'interrupted') return { baseStatus: 'interrupted', errorMessage: error || '' };
+    return { baseStatus: currentBase, errorMessage: '' };
 }
 
 // 当前正在看的视频：活动时间最新的那个；都没活动时退化为最近检测到的

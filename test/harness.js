@@ -124,7 +124,9 @@ function createHarness() {
     };
 
     function emitMessage(message, sender = { id: 'test-ext' }) {
-        runtimeEvent._emit(message, sender, () => {});
+        return new Promise((resolve) => {
+            runtimeEvent._emit(message, sender, resolve);
+        });
     }
 
     const chrome = {

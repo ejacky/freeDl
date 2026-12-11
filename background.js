@@ -5,7 +5,7 @@ const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
 // 与 popup 共用「同一个视频」的识别逻辑（MV3 非 module 的 SW 用 importScripts 加载）
 importScripts('media-key.js');
-const { idToken } = FreeDlMedia;
+const { idToken, mediaKeyFor, normalizeVideoUrl } = FreeDlMedia;
 
 // ========== Offscreen Document ==========
 let offscreenDocument = null;
@@ -252,9 +252,12 @@ function nextTaskId(url) {
     return `${url}#${taskSeq}`;
 }
 
+// 同一个视频换了 token 也算「已在队列」，避免重复下载
 function findTaskByUrl(url) {
+    const key = mediaKeyFor(url);
     return downloadQueue.find(t =>
-        t.url === url && (t.status === 'active' || t.status === 'queued' || t.status === 'cancelling')
+        mediaKeyFor(t.url) === key &&
+        (t.status === 'active' || t.status === 'queued' || t.status === 'cancelling' || t.status === 'saving')
     );
 }
 
@@ -262,6 +265,7 @@ function queueSnapshot() {
     return downloadQueue.map(t => ({
         taskId: t.taskId,
         url: t.url,
+        mediaKey: mediaKeyFor(t.url),
         tabId: t.tabId,
         videoName: t.videoName,
         status: t.status,
@@ -278,9 +282,14 @@ async function restoreQueue() {
     try {
         const data = await chrome.storage.session.get(QUEUE_STORAGE_KEY);
         const saved = Array.isArray(data[QUEUE_STORAGE_KEY]) ? data[QUEUE_STORAGE_KEY] : [];
-        const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling');
+        const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling' || t.status === 'saving');
         if (orphan) {
-            reportTaskError(orphan, '浏览器回收了后台进程，下载已中断，请重新下载');
+            // 被 SW 生命周期打断，不是用户的错，不该记成「下载失败」
+            notifyTaskFinished({
+                ...orphan,
+                outcome: 'interrupted',
+                errorMessage: '浏览器回收了后台进程，下载已中断，可重试'
+            });
             try {
                 await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
             } catch {}
@@ -321,7 +330,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 return true;
             }
             if (findTaskByUrl(url)) {
-                sendResponse({ success: false, error: '该视频已在下载队列中' });
+                const existing = findTaskByUrl(url);
+                sendResponse({ success: true, alreadyQueued: true, taskId: existing.taskId });
                 return true;
             }
             downloadM3U8Video(url, message.videoName, message.tabId)
@@ -368,6 +378,7 @@ function handleOffscreenProgress(data) {
                     type: 'progress',
                     taskId: task.taskId,
                     url: task.url,
+                    mediaKey: mediaKeyFor(task.url),
                     percentage: task.percentage,
                     message: data.message
                 });
@@ -390,6 +401,23 @@ function sendQueueUpdate() {
         progressPort.postMessage({
             type: 'queueUpdate',
             queue: queueSnapshot()
+        });
+    } catch {}
+}
+
+// 显式终态：popup 不再靠百分比/队列消失去猜结果
+function notifyTaskFinished(task) {
+    if (!progressPort) return;
+    try {
+        progressPort.postMessage({
+            type: 'taskFinished',
+            taskId: task.taskId,
+            url: task.url,
+            mediaKey: mediaKeyFor(task.url),
+            outcome: task.outcome || 'failed',
+            error: task.errorMessage || null,
+            filename: task.filename || null,
+            live: !!task.live
         });
     } catch {}
 }
@@ -488,21 +516,32 @@ async function startActualDownload(task) {
             throw new Error('M3U8 文件中未找到有效的视频片段');
         }
 
+        // 没有 ENDLIST 的清单是直播：内容会持续变化，历史里需要降级标注
+        task.live = !/#EXT-X-ENDLIST/i.test(fetched.text);
+
         const filename = `${videoName}.mp4`;
+        task.filename = filename;
         if (fetched.viaProxy && tabId) {
             await downloadViaContentScript(tabId, segments, filename, task);
         } else {
             await downloadViaOffscreen(segments.map(s => s.url), filename, task);
         }
 
+        task.outcome = 'downloaded';
+
     } catch (error) {
-        if (task.cancelled || error.name === 'AbortError') {
+        const cancelled = task.cancelled || error.name === 'AbortError';
+        task.outcome = cancelled ? 'cancelled' : (task.interrupted ? 'interrupted' : 'failed');
+        task.errorMessage = cancelled ? null : error.message;
+
+        if (cancelled) {
             log('Download cancelled:', url);
         } else {
             warn('Download failed:', error);
             reportTaskError(task, error.message);
         }
     } finally {
+        notifyTaskFinished(task);
         downloadQueue = downloadQueue.filter(t => t.taskId !== task.taskId);
         persistQueue();
 
@@ -522,6 +561,11 @@ async function startActualDownload(task) {
 async function cancelDownload(taskId) {
     const task = downloadQueue.find(t => t.taskId === taskId);
     if (!task) return; // 已经结束的任务不报错
+
+    // 已经在写文件：取消会造成「取消了但文件其实已保存」的错位，直接拒绝
+    if (task.status === 'saving') {
+        throw new Error('正在保存文件，无法取消');
+    }
 
     task.cancelled = true;
 
@@ -632,6 +676,7 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
                         type: 'progress',
                         taskId: task.taskId,
                         url: task.url,
+                        mediaKey: mediaKeyFor(task.url),
                         percentage: task.percentage,
                         message: `下载中... ${task.percentage}%`
                     });
@@ -667,6 +712,11 @@ async function downloadViaOffscreen(segmentUrls, filename, task) {
 }
 
 async function saveBlobUrl(blobUrl, filename, task) {
+    // 进入「保存中」：此后不再接受取消
+    task.status = 'saving';
+    persistQueue();
+    sendQueueUpdate();
+
     let downloadId;
     try {
         downloadId = await chrome.downloads.download({

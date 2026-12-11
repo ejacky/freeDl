@@ -201,6 +201,47 @@ test('escapeHtml：页面标题里的标签不会注入 DOM', () => {
     assert.equal(popup.escapeHtml(null), '');
 });
 
+test('resolveStatus：队列与终态的优先级', () => {
+    const popup = loadPopup();
+    const q = new Map([
+        ['k1', { status: 'active' }],
+        ['k2', { status: 'saving' }],
+        ['k3', { status: 'queued' }]
+    ]);
+    assert.equal(popup.resolveStatus({ mediaKey: 'k2', baseStatus: 'downloaded' }, q), 'saving');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k1', baseStatus: 'downloaded' }, q), 'active');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k3', baseStatus: 'available' }, q), 'queued');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k9', baseStatus: 'downloaded' }, q), 'downloaded');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k9', baseStatus: 'failed' }, q), 'failed');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k9' }, q), 'available');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k1', unsupported: true }, q), 'unsupported');
+});
+
+test('statusLabel：每个状态都有文案，排队取真实位置', () => {
+    const popup = loadPopup();
+    const queue = [
+        { mediaKey: 'a', status: 'queued' },
+        { mediaKey: 'b', status: 'queued' }
+    ];
+    assert.equal(popup.statusLabel({ status: 'available' }, queue), '可下载');
+    assert.equal(popup.statusLabel({ status: 'downloaded' }, queue), '已下载');
+    assert.equal(popup.statusLabel({ status: 'failed' }, queue), '下载失败');
+    assert.equal(popup.statusLabel({ status: 'interrupted' }, queue), '已中断');
+    assert.equal(popup.statusLabel({ status: 'unsupported' }, queue), '暂不支持');
+    assert.equal(popup.statusLabel({ status: 'saving' }, queue), '正在保存…');
+    assert.equal(popup.statusLabel({ status: 'active', percentage: 42 }, queue), '下载中 42%');
+    assert.equal(popup.statusLabel({ status: 'queued', mediaKey: 'b' }, queue), '排队中 #2');
+    assert.equal(popup.statusLabel({ status: 'queued', mediaKey: 'zzz' }, queue), '排队中');
+});
+
+test('nextBaseStatus：取消不改状态，重试成功覆盖失败', () => {
+    const popup = loadPopup();
+    assert.deepEqual(popup.nextBaseStatus('available', 'cancelled'), { baseStatus: 'available', errorMessage: '' });
+    assert.deepEqual(popup.nextBaseStatus('failed', 'downloaded'), { baseStatus: 'downloaded', errorMessage: '' });
+    assert.deepEqual(popup.nextBaseStatus('available', 'failed', 'HTTP 403'), { baseStatus: 'failed', errorMessage: 'HTTP 403' });
+    assert.equal(popup.nextBaseStatus('downloaded', 'interrupted', 'SW 回收').baseStatus, 'interrupted');
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

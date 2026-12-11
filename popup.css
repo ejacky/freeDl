@@ -457,23 +457,31 @@ body {
     font-size: 10px;
     font-weight: 500;
     white-space: nowrap;
+    margin-left: auto;
 }
 
-.item-status.active {
-    color: #2196f3;
+.item-status.available { color: #94A3B8; }
+.item-status.downloaded { color: #10B981; }
+.item-status.failed { color: #EF4444; }
+.item-status.interrupted { color: #F97316; }
+.item-status.unsupported { color: #6B7280; }
+.item-status.saving { color: #0EA5E9; }
+.item-status.active { color: #2196F3; }
+.item-status.queued { color: #F59E0B; }
+.item-status.cancelling { color: #94A3B8; }
+
+/* 行状态色条：只靠色条 + 文字区分，不加底色，避免三重编码 */
+.url-item {
+    border-left: 3px solid transparent;
 }
 
-.item-status.queued {
-    color: #f59e0b;
-}
-
-.item-status.completed {
-    color: #4caf50;
-}
-
-.item-status.error {
-    color: #ef4444;
-}
+.url-item[data-status="active"] { border-left-color: #2196F3; }
+.url-item[data-status="queued"] { border-left-color: #F59E0B; }
+.url-item[data-status="saving"] { border-left-color: #0EA5E9; }
+.url-item[data-status="downloaded"] { border-left-color: #10B981; }
+.url-item[data-status="failed"] { border-left-color: #EF4444; }
+.url-item[data-status="interrupted"] { border-left-color: #F97316; }
+.url-item[data-status="unsupported"] { border-left-color: #D1D5DB; }
 
 /* ===== Inline Progress Bar ===== */
 .item-progress-track {

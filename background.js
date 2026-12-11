@@ -45,10 +45,19 @@ async function closeOffscreenDocument() {
 }
 
 // ========== URL Detection & Storage ==========
-const detectedUrls = new Map();    // tabId → Set<url>
-const pageUrls = new Map();         // tabId → pageUrl
-const URL_STORAGE_KEY = 'detectedUrls';
-const PAGE_STORAGE_KEY = 'pageUrls';
+// tabId → Map<url, { origin, title, lastSeen }>
+// 来源按「每个 URL」记录：跨站保留后，每个视频要能标出它来自哪个站
+const detectedUrls = new Map();
+const tabTopOrigin = new Map();   // tabId → 顶层页面 origin
+const closedTabs = new Set();     // 已关闭标签页：条目仍保留
+
+const DETECT_KEY = 'detectedV2';
+const LEGACY_URL_KEY = 'detectedUrls';
+const LEGACY_PAGE_KEY = 'pageUrls';
+const DETECT_VERSION = 2;
+const MAX_URLS_PER_TAB = 50;
+const MAX_URLS_TOTAL = 500;
+const HOT_WINDOW_MS = 60 * 1000;
 
 // ========== Media Activity ==========
 // 「正在播放」的信号：同一个视频 ID 的分片还在被持续请求。
@@ -88,46 +97,155 @@ function activityOf(tabId) {
     return out;
 }
 
-function persistUrls(tabId) {
-    chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
-        const urlAll = data[URL_STORAGE_KEY] || {};
-        const pageAll = data[PAGE_STORAGE_KEY] || {};
+// ========== 检测结果的持久化与淘汰 ==========
 
-        // 内存里没有就写「删除」，否则 SW 重启后已清理的链接会复活
-        if (detectedUrls.has(tabId)) urlAll[tabId] = Array.from(detectedUrls.get(tabId));
-        else delete urlAll[tabId];
-
-        if (pageUrls.has(tabId)) pageAll[tabId] = pageUrls.get(tabId);
-        else delete pageAll[tabId];
-
-        return chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
-    }).catch(() => {});
+function normalizeOrigin(value) {
+    if (!value) return '';
+    try {
+        return new URL(value).origin;
+    } catch {
+        return '';
+    }
 }
 
-// 清掉某个标签页的检测结果（导航离开 / 关标签页）
-function clearTabUrls(tabId) {
-    if (!tabId || tabId <= 0) return;
-    detectedUrls.delete(tabId);
-    pageUrls.delete(tabId);
-    mediaActivity.delete(tabId);
-    persistUrls(tabId);
-    chrome.action.setIcon({ tabId, path: { 16: 'icons/icon-16.png' } }).catch(() => {});
+let detectReady = Promise.resolve();
+let flushTimer = null;
+let flushChain = Promise.resolve();
+const titledKeys = new Set();
+
+async function flushDetection() {
+    await detectReady;
+    const tabs = {};
+    for (const [tabId, perTab] of detectedUrls) {
+        const entries = {};
+        for (const [url, entry] of perTab) {
+            entries[url] = {
+                origin: entry.origin || '',
+                title: entry.title || '',
+                lastSeen: entry.lastSeen || 0
+            };
+        }
+        tabs[tabId] = { closed: closedTabs.has(Number(tabId)), entries };
+    }
+
+    try {
+        await chrome.storage.session.set({ [DETECT_KEY]: { v: DETECT_VERSION, tabs } });
+    } catch (e) {
+        warn('persist detection failed:', e);
+    }
+}
+
+// 内存是唯一真源，写全量快照；尾防抖避免直播清单每个分片都写盘
+function scheduleFlush() {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flushChain = flushChain.then(flushDetection).catch(() => {});
+    }, 250);
+}
+
+function isHotIn(tabId, url) {
+    const token = idToken(url);
+    if (!token) return false;
+    const ts = mediaActivity.get(tabId)?.get(token);
+    return !!ts && Date.now() - ts < HOT_WINDOW_MS;
+}
+
+// 按 mediaKey 整组淘汰，避免把 master/变体/音轨拆散后留下孤儿音轨
+function evictFromTab(tabId, perTab, need) {
+    const candidates = [...perTab.entries()]
+        .filter(([url]) => !isHotIn(tabId, url))
+        .sort((a, b) => (a[1].lastSeen || 0) - (b[1].lastSeen || 0));
+
+    let removed = 0;
+    for (const [url] of candidates) {
+        if (removed >= need) break;
+        const key = mediaKeyFor(url);
+        for (const candidate of [...perTab.keys()]) {
+            if (mediaKeyFor(candidate) === key && perTab.delete(candidate)) removed++;
+        }
+    }
+}
+
+function pruneDetection() {
+    for (const [tabId, perTab] of detectedUrls) {
+        if (perTab.size > MAX_URLS_PER_TAB) {
+            evictFromTab(tabId, perTab, perTab.size - MAX_URLS_PER_TAB);
+        }
+    }
+
+    let total = 0;
+    for (const perTab of detectedUrls.values()) total += perTab.size;
+    if (total <= MAX_URLS_TOTAL) return;
+
+    const all = [];
+    for (const [tabId, perTab] of detectedUrls) {
+        for (const [url, entry] of perTab) {
+            if (!isHotIn(tabId, url)) {
+                all.push({ tabId, key: mediaKeyFor(url), at: entry.lastSeen || 0 });
+            }
+        }
+    }
+    all.sort((a, b) => a.at - b.at);
+
+    for (const item of all) {
+        if (total <= MAX_URLS_TOTAL) break;
+        const perTab = detectedUrls.get(item.tabId);
+        if (!perTab) continue;
+        for (const url of [...perTab.keys()]) {
+            if (mediaKeyFor(url) === item.key && perTab.delete(url)) total--;
+        }
+    }
+}
+
+// 该 (tab, origin) 首次出现时抓一次标题快照：跨站/关标签页后标题不会退化成当前页标题
+function ensureTitle(tabId, origin) {
+    const key = `${tabId}|${origin}`;
+    if (!origin || titledKeys.has(key)) return;
+    titledKeys.add(key);
+
+    chrome.tabs.get(tabId).then(tab => {
+        const title = String(tab?.title || '').trim().slice(0, 120);
+        if (!title) return;
+        const perTab = detectedUrls.get(tabId);
+        if (!perTab) return;
+        let changed = false;
+        for (const entry of perTab.values()) {
+            if (entry.origin === origin && !entry.title) {
+                entry.title = title;
+                changed = true;
+            }
+        }
+        if (changed) scheduleFlush();
+    }).catch(() => {});
 }
 
 function addUrl(tabId, url, pageUrl = '') {
     if (tabId <= 0 || !url) return;
-    const isFirst = !detectedUrls.has(tabId);
-    if (isFirst) {
-        detectedUrls.set(tabId, new Set());
+
+    const isFirstForTab = !detectedUrls.has(tabId);
+    let perTab = detectedUrls.get(tabId);
+    if (!perTab) {
+        perTab = new Map();
+        detectedUrls.set(tabId, perTab);
     }
-    detectedUrls.get(tabId).add(url);
-    if (pageUrl && !pageUrls.has(tabId)) {
-        pageUrls.set(tabId, pageUrl);
-    }
-    persistUrls(tabId);
+
+    const origin = tabTopOrigin.get(tabId) || normalizeOrigin(pageUrl);
+    const existing = perTab.get(url);
+    perTab.set(url, {
+        origin: (existing && existing.origin) || origin || '',
+        title: (existing && existing.title) || '',
+        lastSeen: Date.now()
+    });
+
+    closedTabs.delete(tabId);
+    if (origin) ensureTitle(tabId, origin);
+
+    pruneDetection();
+    scheduleFlush();
 
     // 首次检测到 m3u8 时点亮扩展图标
-    if (isFirst) {
+    if (isFirstForTab) {
         chrome.action.setIcon({
             tabId,
             path: { 16: 'icons/icon-16-up.png' }
@@ -135,22 +253,71 @@ function addUrl(tabId, url, pageUrl = '') {
     }
 }
 
+function mergeTab(tabId, incoming) {
+    let perTab = detectedUrls.get(tabId);
+    if (!perTab) {
+        perTab = new Map();
+        detectedUrls.set(tabId, perTab);
+    }
+    for (const [url, entry] of incoming) {
+        if (!perTab.has(url)) perTab.set(url, entry);
+    }
+}
+
 async function restoreUrls() {
     try {
-        const data = await chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]);
-        const urlAll = data[URL_STORAGE_KEY] || {};
-        for (const [tid, urls] of Object.entries(urlAll)) {
-            if (Array.isArray(urls) && urls.length > 0) {
-                detectedUrls.set(Number(tid), new Set(urls));
+        const data = await chrome.storage.session.get([DETECT_KEY, LEGACY_URL_KEY, LEGACY_PAGE_KEY]);
+        const v2 = data[DETECT_KEY];
+
+        if (v2 && v2.v === DETECT_VERSION && v2.tabs) {
+            for (const [tid, tab] of Object.entries(v2.tabs)) {
+                const tabId = Number(tid);
+                const perTab = new Map();
+                for (const [url, entry] of Object.entries((tab && tab.entries) || {})) {
+                    perTab.set(url, {
+                        origin: (entry && entry.origin) || '',
+                        title: (entry && entry.title) || '',
+                        lastSeen: (entry && entry.lastSeen) || 0
+                    });
+                }
+                if (perTab.size > 0) mergeTab(tabId, perTab);
+                if (tab && tab.closed) closedTabs.add(tabId);
             }
+            return;
         }
-        const pageAll = data[PAGE_STORAGE_KEY] || {};
-        for (const [tid, pageUrl] of Object.entries(pageAll)) {
-            pageUrls.set(Number(tid), pageUrl);
+
+        // 旧格式：{ tabId: [url, ...] } + pageUrls
+        const legacyUrls = data[LEGACY_URL_KEY];
+        if (legacyUrls) {
+            const legacyPages = data[LEGACY_PAGE_KEY] || {};
+            for (const [tid, urls] of Object.entries(legacyUrls)) {
+                const tabId = Number(tid);
+                const origin = normalizeOrigin(legacyPages[tid] || '');
+                const perTab = new Map();
+                for (const url of Array.isArray(urls) ? urls : []) {
+                    if (typeof url === 'string') {
+                        perTab.set(url, { origin, title: '', lastSeen: 0 });
+                    }
+                }
+                if (perTab.size > 0) mergeTab(tabId, perTab);
+            }
+            await chrome.storage.session.remove([LEGACY_URL_KEY, LEGACY_PAGE_KEY]).catch(() => {});
+            scheduleFlush();
         }
     } catch (e) {
         warn('restoreUrls failed:', e);
     }
+}
+
+// SW 刚醒时还没看到 main_frame，先用现有标签页的 URL 播种顶层 origin
+async function seedTabOrigins() {
+    try {
+        const tabs = await chrome.tabs.query({});
+        for (const tab of tabs) {
+            const origin = normalizeOrigin(tab.url || '');
+            if (tab.id && origin) tabTopOrigin.set(tab.id, origin);
+        }
+    } catch {}
 }
 
 function isM3u8Url(url) {
@@ -163,9 +330,12 @@ function isM3u8Url(url) {
 function setupWebRequestListener() {
     chrome.webRequest.onBeforeRequest.addListener(
         (details) => {
-            // 整页导航：上一页的检测结果作废（SPA 的 pushState 不触发 main_frame，不会误清）
             if (details.type === 'main_frame' && details.tabId > 0) {
-                clearTabUrls(details.tabId);
+                // 导航不再清空检测结果（跨站也要保留），只更新来源与「谁在播」
+                const origin = normalizeOrigin(details.url);
+                if (origin) tabTopOrigin.set(details.tabId, origin);
+                mediaActivity.delete(details.tabId);
+                closedTabs.delete(details.tabId);
             }
             // 任何请求都记一次活动时间：分片请求持续不断，能反映「哪个视频正在播放」
             touchMediaActivity(details.tabId, details.url);
@@ -202,37 +372,32 @@ function setupWebRequestListener() {
 }
 
 setupWebRequestListener();
-restoreUrls();
+detectReady = restoreUrls().then(seedTabOrigins).catch(() => {});
 
 // ========== Multi-tab Query ==========
 async function getAllDetectedUrls() {
+    await detectReady;
+
     const tabs = [];
-    for (const [tabId, urlSet] of detectedUrls) {
-        if (urlSet.size === 0) continue;
+    for (const [tabId, perTab] of detectedUrls) {
+        if (perTab.size === 0) continue;
+
+        const entries = [...perTab.entries()].map(([url, entry]) => ({
+            url,
+            origin: entry.origin || '',
+            title: entry.title || '',
+            lastSeen: entry.lastSeen || 0
+        }));
+
         tabs.push({
             tabId: Number(tabId),
-            pageUrl: pageUrls.get(tabId) || '',
-            urls: Array.from(urlSet),
-            activity: activityOf(tabId)
+            closed: closedTabs.has(Number(tabId)),
+            entries,
+            urls: entries.map(e => e.url),
+            activity: activityOf(Number(tabId))
         });
     }
-    // 也补一下 session 里有但内存没有的（SW 重启后未访问过的 tab）
-    try {
-        const data = await chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]);
-        const urlAll = data[URL_STORAGE_KEY] || {};
-        const pageAll = data[PAGE_STORAGE_KEY] || {};
-        for (const [tid, urls] of Object.entries(urlAll)) {
-            const id = Number(tid);
-            if (!detectedUrls.has(id) && Array.isArray(urls) && urls.length > 0) {
-                tabs.push({
-                    tabId: id,
-                    pageUrl: pageAll[tid] || '',
-                    urls,
-                    activity: activityOf(id)
-                });
-            }
-        }
-    } catch {}
+
     return { success: true, tabs };
 }
 
@@ -306,19 +471,45 @@ async function restoreQueue() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.action) {
         case 'getAllDetectedUrls':
-            getAllDetectedUrls().then(result => sendResponse(result)).catch(() => sendResponse({ success: true, tabs: [] }));
+            getAllDetectedUrls()
+                .then(result => sendResponse(result))
+                .catch(err => sendResponse({ success: false, error: err.message }));
             return true;
 
         case 'deleteDetectedUrl': {
-            const { targetTabId, targetUrl } = message;
-            if (targetTabId && targetUrl && detectedUrls.has(targetTabId)) {
-                detectedUrls.get(targetTabId).delete(targetUrl);
-                if (detectedUrls.get(targetTabId).size === 0) {
-                    detectedUrls.delete(targetTabId);
-                    pageUrls.delete(targetTabId);
+            // 按 mediaKey 跨标签页删：同一视频的 master/变体/音轨要一起走，否则下次打开会「复活」
+            const { mediaKey, targetUrl } = message;
+            for (const [, perTab] of detectedUrls) {
+                for (const url of [...perTab.keys()]) {
+                    if (mediaKey ? mediaKeyFor(url) === mediaKey : url === targetUrl) {
+                        perTab.delete(url);
+                    }
                 }
-                persistUrls(targetTabId);
             }
+            for (const [tabId, perTab] of [...detectedUrls]) {
+                if (perTab.size === 0) {
+                    detectedUrls.delete(tabId);
+                    closedTabs.delete(tabId);
+                }
+            }
+            scheduleFlush();
+            sendResponse({ success: true });
+            return true;
+        }
+
+        case 'clearOtherSources': {
+            // 跨站保留需要出口：只留指定的来源
+            const keep = new Set(Array.isArray(message.keepOrigins) ? message.keepOrigins : []);
+            for (const [tabId, perTab] of [...detectedUrls]) {
+                for (const [url, entry] of [...perTab]) {
+                    if (!keep.has(entry.origin)) perTab.delete(url);
+                }
+                if (perTab.size === 0) {
+                    detectedUrls.delete(tabId);
+                    closedTabs.delete(tabId);
+                }
+            }
+            scheduleFlush();
             sendResponse({ success: true });
             return true;
         }
@@ -391,7 +582,13 @@ function handleOffscreenProgress(data) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-    clearTabUrls(tabId);
+    // 关标签页不再丢条目：保留并标记「已关闭」，随浏览器退出自然清空
+    mediaActivity.delete(tabId);
+    tabTopOrigin.delete(tabId);
+    if (detectedUrls.has(tabId)) {
+        closedTabs.add(tabId);
+        scheduleFlush();
+    }
 });
 
 // ========== Download Core ==========

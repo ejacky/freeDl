@@ -274,6 +274,43 @@ test('validateM3u8：加密流与 BYTERANGE 标记为暂不支持', async () => 
     assert.equal((await normal.validateM3u8('https://cdn.example.com/n.m3u8')).unsupported, false);
 });
 
+test('buildSourceGroups：按 (tabId, origin) 分组，同源不同标签页不合并', () => {
+    const popup = loadPopup();
+    const groups = popup.buildSourceGroups([
+        { tabId: 1, origin: 'https://a.com', url: 'u1', lastSeen: 10, order: 1 },
+        { tabId: 1, origin: 'https://a.com', url: 'u2', lastSeen: 20, order: 2 },
+        { tabId: 1, origin: 'https://b.com', url: 'u3', lastSeen: 30, order: 3 },
+        { tabId: 2, origin: 'https://a.com', url: 'u4', lastSeen: 40, order: 4 }
+    ]);
+    assert.equal(groups.length, 3);
+
+    const a = groups.find((g) => g.tabId === 1 && g.origin === 'https://a.com');
+    assert.equal(a.entries.length, 2);
+    assert.equal(a.lastSeen, 20);
+});
+
+test('planPrimaryGroupKeys：当前标签页优先，否则展开最近来源', () => {
+    const popup = loadPopup();
+    const groups = [
+        { key: 'k1', tabId: 1, lastSeen: 10 },
+        { key: 'k2', tabId: 2, lastSeen: 99 }
+    ];
+    assert.deepEqual(popup.planPrimaryGroupKeys(groups, 2), ['k2']);
+    assert.deepEqual(popup.planPrimaryGroupKeys(groups, 7), ['k2']);
+    assert.deepEqual(popup.planPrimaryGroupKeys([], 1), []);
+});
+
+test('proxyTabIdFor：只有来源与 tab 当前页面一致才允许走代理', () => {
+    const popup = loadPopup();
+    const tabInfo = new Map([
+        [1, { url: 'https://a.com/page', title: 'A' }],
+        [2, { url: 'https://b.com/page', title: 'B' }]
+    ]);
+    assert.equal(popup.proxyTabIdFor({ tabId: 1, sourceOrigin: 'https://a.com' }, tabInfo), 1);
+    assert.equal(popup.proxyTabIdFor({ tabId: 2, sourceOrigin: 'https://a.com' }, tabInfo), 0);
+    assert.equal(popup.proxyTabIdFor({ tabId: 9, sourceOrigin: 'https://a.com' }, tabInfo), 0);
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

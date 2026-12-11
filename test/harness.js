@@ -158,6 +158,12 @@ function createHarness(options = {}) {
         tabs: {
             onRemoved: tabEvent,
             handlers: {},
+            async get(id) {
+                return { id, url: '', title: '' };
+            },
+            async query() {
+                return [];
+            },
             async sendMessage(tabId, msg) {
                 const handler = this.handlers[msg.action];
                 if (!handler) throw new Error('没有 content script 接收端');
@@ -212,7 +218,7 @@ function createHarness(options = {}) {
     fetchPlaylistText,
     getQueue: () => downloadQueue.slice(),
     setQueue: (q) => { downloadQueue = q; },
-    getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v]])),
+    getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v.keys()]])),
     getAllDetectedUrls
 };`;
 

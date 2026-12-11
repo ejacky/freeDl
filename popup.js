@@ -16,7 +16,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     let progressPort = null;
     let allItems = []; // { url, duration, isMaster, tabId, pageUrl, status, percentage, dom }
     let currentVideoUrl = null;   // 「正在看的」那个视频
-    let showAllMode = false;      // 默认只看当前视频
+    let expandOthers = false;     // 其它来源默认折叠
+    let onlyCurrentVideo = true;  // 当前来源内默认只显示正在播放的那条
+    let activeTabIdCache = 0;
+    let sourceGroups = [];
+    let tabInfoCache = new Map();
     let queueList = [];           // 最近一次队列快照
     let queueByKey = new Map();   // mediaKey → 队列任务
     let history = {};             // downloadHistory 缓存
@@ -31,7 +35,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     document.getElementById('toggleAllLink').addEventListener('click', (e) => {
         e.preventDefault();
-        showAllMode = !showAllMode;
+        expandOthers = !expandOthers;
+        renderVideoList();
+    });
+
+    document.getElementById('toggleCurrentLink').addEventListener('click', (e) => {
+        e.preventDefault();
+        onlyCurrentVideo = !onlyCurrentVideo;
         renderVideoList();
     });
 
@@ -57,14 +67,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    // 每个标签页只取一次标题（多标签页时避免重复查询）
-    async function loadTabTitles(tabIds) {
+    // 每个标签页只取一次 { url, title }：跨站后要靠 url 判断还能不能做代理
+    async function loadTabInfo(tabIds) {
         const map = new Map();
         await Promise.all(tabIds.map(async (tabId) => {
             try {
                 const tab = await chrome.tabs.get(tabId);
-                const name = sanitizeFileName(tab?.title || '');
-                if (name) map.set(tabId, name);
+                map.set(tabId, {
+                    url: tab?.url || '',
+                    title: String(tab?.title || '').trim()
+                });
             } catch {
                 /* 没有 tabs 权限或标签页已关闭 */
             }
@@ -256,50 +268,79 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function detectVideo() {
         showStatus('正在检测页面中的视频...', 'info');
         allItems = [];
+        clearListDom();
         try {
             const res = await chrome.runtime.sendMessage({ action: 'getAllDetectedUrls' });
-            if (!res?.success || !res.tabs?.length) {
-                showStatus('未检测到视频链接', 'error');
+
+            if (!res || res.success === false) {
+                showStatus(`检测失败：${(res && res.error) || '后台无响应'}`, 'error');
+                return;
+            }
+            if (!res.tabs || res.tabs.length === 0) {
+                showStatus('未检测到视频链接 · 打开视频并播放后重试', 'error');
                 return;
             }
 
-            // 收集所有 tab 的 URL；order 保留检测顺序（越晚检测到越靠后）
             const activityByTab = new Map();
             const flat = [];
             let order = 0;
             for (const tab of res.tabs) {
                 activityByTab.set(tab.tabId, tab.activity || {});
-                for (const url of tab.urls) {
-                    flat.push({ url, tabId: tab.tabId, pageUrl: tab.pageUrl, order: order++ });
+                for (const entry of (tab.entries || [])) {
+                    flat.push({
+                        url: entry.url,
+                        tabId: tab.tabId,
+                        pageUrl: entry.origin || '',
+                        origin: entry.origin || '',
+                        title: entry.title || '',
+                        closed: !!tab.closed,
+                        lastSeen: entry.lastSeen || 0,
+                        order: order++
+                    });
                 }
             }
 
-            // 同一个视频的多码率清单 / 独立音轨在这里合并成一条
-            const videos = await collectVideos(flat);
-            const result = videos.map(v => ({
-                ...v,
-                mediaKey: mediaKeyFor(v.url),
-                baseStatus: 'available',
-                status: 'available',
-                errorMessage: '',
-                percentage: 0,
-                // 分片还在被请求的时间：判断「哪个视频正在看」
-                lastActivity: (activityByTab.get(v.tabId) || {})[idToken(v.url)] || 0
-            }));
+            activeTabIdCache = await getActiveTabId();
+            sourceGroups = buildSourceGroups(flat);
+            sourceGroups.sort((a, b) => b.lastSeen - a.lastSeen);
 
-            if (result.length === 0) {
+            // 只校验最近的若干个来源：历史条目再多，打开 popup 也不该变慢
+            const evaluated = sourceGroups.slice(0, MAX_SOURCE_GROUPS);
+            const videos = await collectVideos(evaluated.flatMap(g => g.entries));
+
+            if (videos.length === 0) {
                 const lastError = await takeLastError();
                 showStatus(lastError
                     ? `未检测到可用链接，上次下载失败：${lastError.error}`
-                    : '未检测到有效的视频链接', 'error');
+                    : '捕获到链接，但没有可下载的视频（可能已失效）', 'error');
                 return;
             }
 
-            // 视频名称：同一个标签页只查一次标题，拿不到就用域名兜底
-            const titleByTab = await loadTabTitles([...new Set(result.map(i => i.tabId))]);
-            for (const item of result) {
-                item.baseName = titleByTab.get(item.tabId) || hostFallbackName(item.pageUrl);
-            }
+            const tabInfo = await loadTabInfo([...new Set(videos.map(v => v.tabId))]);
+            tabInfoCache = tabInfo;
+
+            const result = videos.map(v => {
+                const source = sourceGroups.find(g => g.tabId === v.tabId && g.origin === (v.pageUrl || ''))
+                    || { origin: v.pageUrl || '', title: '', closed: false };
+                const info = tabInfo.get(v.tabId);
+                const baseName = source.title || (info && info.title) || hostFallbackName(source.origin);
+
+                return {
+                    ...v,
+                    sourceKey: `${v.tabId}|${source.origin}`,
+                    sourceOrigin: source.origin,
+                    sourceClosed: !!source.closed,
+                    baseName,
+                    mediaKey: mediaKeyFor(v.url),
+                    baseStatus: 'available',
+                    status: 'available',
+                    errorMessage: '',
+                    percentage: 0,
+                    // 分片还在被请求的时间：判断「哪个视频正在看」
+                    lastActivity: (activityByTab.get(v.tabId) || {})[idToken(v.url)] || 0
+                };
+            });
+
             composeDisplayNames(result);
 
             allItems = result;
@@ -307,7 +348,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             applyHistoryToItems();
             updateHistoryLink();
             currentVideoUrl = pickCurrentVideoUrl(result);
-            showAllMode = false;
+            expandOthers = false;
             renderVideoList();
 
             const lastError = await takeLastError();
@@ -318,6 +359,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         } catch (e) {
             showStatus('检测视频失败: ' + e.message, 'error');
+        }
+    }
+
+    function clearListDom() {
+        videoListDiv.innerHTML = '';
+        videoInfoDiv.classList.add('hidden');
+    }
+
+    async function getActiveTabId() {
+        try {
+            const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+            return tabs[0]?.id || 0;
+        } catch {
+            return 0;
         }
     }
 
@@ -337,67 +392,97 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 校验、分组与合并逻辑在文件底部（顶层函数，便于单元测试）
 
     // ========== UI Rendering ==========
-    // 默认只显示「正在看的」那个视频，其余收在「显示全部」后面
+    // 默认：当前来源 + 当前视频；其它来源折叠、当前来源内可切换「看全部视频」
     function renderVideoList() {
-        // 「只看当前」时仍要显示：正在下载/排队的（含页面已切走的合成行）
-        const visible = (!showAllMode && currentVideoUrl)
-            ? allItems.filter(i => i.url === currentVideoUrl
-                || i.synthetic
-                || i.status === 'active'
-                || i.status === 'queued'
-                || i.status === 'cancelling'
-                || i.status === 'saving')
-            : allItems;
+        const groups = groupItemsBySource(allItems);
+        const primaryKeys = new Set(planPrimaryGroupKeys(groups, activeTabIdCache));
+
+        const visible = [];
+        for (const group of groups) {
+            const isPrimary = primaryKeys.has(group.key);
+            if (!isPrimary && !expandOthers) continue;
+            visible.push(...filterGroupItems(group, isPrimary));
+        }
+
+        // 在途/合成行始终显示（页面已切走也要能取消）
+        for (const item of allItems) {
+            if (visible.includes(item)) continue;
+            if (item.synthetic || isInFlightStatus(item.status)) visible.push(item);
+        }
 
         showAllVideos(visible);
+        updateCountAndToggles(groups, primaryKeys);
+    }
 
-        const countEl = document.getElementById('videoCountText');
-        countEl.textContent = visible.length === allItems.length
-            ? `共 ${allItems.length} 条`
-            : `当前 ${visible.length} / 共 ${allItems.length} 条`;
+    function filterGroupItems(group, isPrimary) {
+        if (!onlyCurrentVideo || !isPrimary) return group.items;
+        const current = group.items.find(i => i.url === currentVideoUrl);
+        return current ? [current] : group.items;
+    }
 
-        const toggle = document.getElementById('toggleAllLink');
-        if (allItems.length <= 1) {
-            toggle.classList.add('hidden');
+    function updateCountAndToggles(groups, primaryKeys) {
+        const otherGroups = groups.filter(g => !primaryKeys.has(g.key));
+        const primaryItems = groups
+            .filter(g => primaryKeys.has(g.key))
+            .reduce((n, g) => n + g.items.length, 0);
+
+        document.getElementById('videoCountText').textContent =
+            `共 ${allItems.length} 个视频 · ${groups.length} 个来源`;
+
+        const othersLink = document.getElementById('toggleAllLink');
+        if (otherGroups.length === 0) {
+            othersLink.classList.add('hidden');
         } else {
-            toggle.classList.remove('hidden');
-            toggle.textContent = showAllMode ? '只看当前视频' : `显示全部 ${allItems.length} 个`;
+            const count = otherGroups.reduce((n, g) => n + g.items.length, 0);
+            othersLink.classList.remove('hidden');
+            othersLink.textContent = expandOthers
+                ? '收起其它来源'
+                : `其它来源 ${otherGroups.length} 个 · ${count} 个视频`;
+        }
+
+        const currentLink = document.getElementById('toggleCurrentLink');
+        if (primaryItems <= 1) {
+            currentLink.classList.add('hidden');
+        } else {
+            currentLink.classList.remove('hidden');
+            currentLink.textContent = onlyCurrentVideo ? '看全部视频' : '只看当前视频';
         }
     }
 
     function showAllVideos(items) {
         videoListDiv.innerHTML = '';
 
-        // 按来源分组
-        const groups = {};
-        items.forEach(item => {
-            const key = item.pageUrl || `tab:${item.tabId}`;
-            if (!groups[key]) groups[key] = { pageUrl: item.pageUrl || key, items: [] };
-            groups[key].items.push(item);
-        });
+        const groups = new Map();
+        for (const item of items) {
+            const key = item.sourceKey || `${item.tabId}|${item.pageUrl || ''}`;
+            if (!groups.has(key)) {
+                groups.set(key, {
+                    origin: item.sourceOrigin || item.pageUrl || '',
+                    closed: !!item.sourceClosed,
+                    items: []
+                });
+            }
+            groups.get(key).items.push(item);
+        }
 
         let globalIndex = 0;
-        for (const [key, group] of Object.entries(groups)) {
-            // 来源标签
-            const sourceLabel = document.createElement('div');
-            sourceLabel.className = 'source-label';
-            sourceLabel.title = group.pageUrl;
-            const domain = String(group.pageUrl).startsWith('tab:')
-                ? '下载任务（页面已切走）'
-                : extractDomain(group.pageUrl);
-            sourceLabel.innerHTML = `<span class="source-icon">📄</span> ${domain}`;
-            videoListDiv.appendChild(sourceLabel);
+        for (const group of groups.values()) {
+            const label = document.createElement('div');
+            label.className = 'source-label';
+            label.title = group.origin;
+            const name = group.origin ? extractDomain(group.origin) : '下载任务（页面已切走）';
+            label.innerHTML = `<span class="source-icon">📄</span> ${escapeHtml(name)} · ${group.items.length} 个视频${group.closed ? '（已关闭）' : ''}`;
+            videoListDiv.appendChild(label);
 
-            // 创建列表
             const list = document.createElement('div');
             list.className = 'url-list';
 
-            group.items.forEach(item => {
+            for (const item of group.items) {
                 globalIndex++;
                 const el = createItemDom(item, globalIndex);
                 item.dom = el;
                 list.appendChild(el);
-            });
+            }
 
             videoListDiv.appendChild(list);
         }
@@ -500,7 +585,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         try {
-            const tabId = item.tabId || (await getActiveTab()).id;
+            // 跨站/页面已切走时不能用当前页面做代理，传 0 让后台只走直连
+            const tabId = proxyTabIdFor(item, tabInfoCache);
             // 显示什么名字就存成什么名字
             const videoName = item.baseName || await getDefaultVideoName(item);
 
@@ -544,11 +630,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             await chrome.runtime.sendMessage({
                 action: 'deleteDetectedUrl',
-                targetTabId: item.tabId,
+                // 按 mediaKey 跨标签页删：同一视频的码率/音轨副本要一起走，否则下次打开会复活
+                mediaKey: item.mediaKey || mediaKeyFor(item.url),
                 targetUrl: item.url
             });
-            // 从列表中移除
-            allItems = allItems.filter(i => i.url !== item.url);
+            // 从列表中移除同一视频的所有副本
+            const key = item.mediaKey || mediaKeyFor(item.url);
+            allItems = allItems.filter(i => (i.mediaKey || mediaKeyFor(i.url)) !== key);
             if (currentVideoUrl === item.url) {
                 currentVideoUrl = pickCurrentVideoUrl(allItems);
             }
@@ -557,12 +645,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                 showStatus('已清空所有视频链接', 'info');
             }
         } catch {}
-    }
-
-    async function getActiveTab() {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tabs[0]?.id) throw new Error('未找到活动标签页');
-        return tabs[0];
     }
 
     async function getDefaultVideoName(item) {
@@ -787,6 +869,80 @@ function nextBaseStatus(currentBase, outcome, error) {
     if (outcome === 'failed') return { baseStatus: 'failed', errorMessage: error || '' };
     if (outcome === 'interrupted') return { baseStatus: 'interrupted', errorMessage: error || '' };
     return { baseStatus: currentBase, errorMessage: '' };
+}
+
+const MAX_SOURCE_GROUPS = 12;
+
+function isInFlightStatus(status) {
+    return status === 'active' || status === 'queued' || status === 'cancelling' || status === 'saving';
+}
+
+// 未校验的条目先按 (tabId, origin) 归组；来源是「每个 URL 自己的站」
+function buildSourceGroups(flat) {
+    const map = new Map();
+    for (const entry of flat) {
+        const origin = entry.origin || entry.pageUrl || '';
+        const key = `${entry.tabId}|${origin}`;
+        let group = map.get(key);
+        if (!group) {
+            group = {
+                key,
+                tabId: entry.tabId,
+                origin,
+                title: entry.title || '',
+                closed: !!entry.closed,
+                entries: [],
+                lastSeen: 0
+            };
+            map.set(key, group);
+        }
+        group.entries.push(entry);
+        group.lastSeen = Math.max(group.lastSeen, entry.lastSeen || 0, entry.order || 0);
+        if (!group.title && entry.title) group.title = entry.title;
+        if (entry.closed) group.closed = true;
+    }
+    return [...map.values()];
+}
+
+function groupItemsBySource(items) {
+    const map = new Map();
+    for (const item of items) {
+        const key = item.sourceKey || `${item.tabId}|${item.pageUrl || ''}`;
+        let group = map.get(key);
+        if (!group) {
+            group = {
+                key,
+                tabId: item.tabId,
+                origin: item.sourceOrigin || item.pageUrl || '',
+                closed: !!item.sourceClosed,
+                items: [],
+                lastSeen: 0
+            };
+            map.set(key, group);
+        }
+        group.items.push(item);
+        group.lastSeen = Math.max(group.lastSeen, item.lastSeen || 0, item.lastActivity || 0);
+    }
+    return [...map.values()];
+}
+
+// 主视图：当前标签页的来源；当前页没有视频时展开最近的一个来源
+function planPrimaryGroupKeys(groups, activeTabId) {
+    const current = groups.filter(g => g.tabId === activeTabId);
+    if (current.length > 0) return current.map(g => g.key);
+    if (groups.length === 0) return [];
+    return [groups.slice().sort((a, b) => b.lastSeen - a.lastSeen)[0].key];
+}
+
+// 跨站 / 页面已切走时不能用这个 tab 做代理（Referer、Origin 都会错），返回 0 让后台退回直连
+function proxyTabIdFor(item, tabInfo) {
+    const info = tabInfo && tabInfo.get(item.tabId);
+    if (!info || !info.url) return 0;
+    try {
+        return new URL(info.url).origin === (item.sourceOrigin || '') ? item.tabId : 0;
+    } catch {
+        return 0;
+    }
 }
 
 // 当前正在看的视频：活动时间最新的那个；都没活动时退化为最近检测到的

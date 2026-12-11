@@ -246,29 +246,73 @@ test('SW 回收后的孤儿任务记为 interrupted，不写成失败', async ()
     assert.equal(hist[VIDEO_KEY].outcome, 'interrupted');
 });
 
-test('整页导航会清掉该标签页之前的检测结果，SPA 请求不会', async () => {
+test('整页导航不再清空检测结果，只重置播放活动', async () => {
+    const h = createHarness();
+    await h.ready;
+
+    const onRequest = h.chrome.webRequest.onBeforeRequest;
+    const A = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
+
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 5, url: A, initiator: 'https://x.com' }, {});
+    assert.equal(Object.keys(h.bg.getDetected()).length, 1);
+
+    // 页面重载 / 整页跳转：条目要保留（播放列表可能来自缓存，不会再有请求）
+    onRequest._emit({ type: 'main_frame', tabId: 5, url: 'https://x.com/someone/status/1' }, {});
+    await h.settle(3);
+
+    assert.equal(Object.keys(h.bg.getDetected()).length, 1, '导航后条目应保留');
+
+    const res = await h.bg.getAllDetectedUrls();
+    const tab = res.tabs.find(t => t.tabId === 5);
+    assert.deepEqual(tab.activity, {}, '导航后播放活动表应被重置');
+});
+
+test('跨站导航后两个来源各自保留', async () => {
     const h = createHarness();
     await h.ready;
 
     const onRequest = h.chrome.webRequest.onBeforeRequest;
 
-    onRequest._emit(
-        { type: 'xmlhttprequest', tabId: 5, url: 'https://cdn.example.com/v/index.m3u8', initiator: 'https://site.com' },
-        {}
-    );
-    assert.deepEqual(Object.keys(h.bg.getDetected()), ['5']);
-
-    // 同页面的后续请求（SPA / 轮询）不清
-    onRequest._emit(
-        { type: 'xmlhttprequest', tabId: 5, url: 'https://cdn.example.com/v/other.m3u8', initiator: 'https://site.com' },
-        {}
-    );
-    assert.equal(Object.keys(h.bg.getDetected()).length, 1);
-
-    // 整页导航：上一页的结果作废
-    onRequest._emit({ type: 'main_frame', tabId: 5, url: 'https://site.com/next' }, {});
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 6, url: 'https://a.com/v/1.m3u8', initiator: 'https://a.com' }, {});
+    onRequest._emit({ type: 'main_frame', tabId: 6, url: 'https://b.com/page' }, {});
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 6, url: 'https://b.com/v/2.m3u8', initiator: 'https://b.com' }, {});
     await h.settle(3);
-    assert.deepEqual(h.bg.getDetected(), {});
+
+    const res = await h.bg.getAllDetectedUrls();
+    const tab = res.tabs.find(t => t.tabId === 6);
+    assert.deepEqual(tab.entries.map(e => e.origin).sort(), ['https://a.com', 'https://b.com']);
+});
+
+test('关闭标签页也保留条目并标记为 closed', async () => {
+    const h = createHarness();
+    await h.ready;
+
+    h.chrome.webRequest.onBeforeRequest._emit(
+        { type: 'xmlhttprequest', tabId: 8, url: 'https://a.com/v/1.m3u8', initiator: 'https://a.com' },
+        {}
+    );
+    h.chrome.tabs.onRemoved._emit(8, {});
+    await h.settle(3);
+
+    const res = await h.bg.getAllDetectedUrls();
+    const tab = res.tabs.find(t => t.tabId === 8);
+    assert.ok(tab, '关标签页后条目应保留');
+    assert.equal(tab.closed, true);
+});
+
+test('旧格式 session 数据能迁移到新结构', async () => {
+    const h = createHarness({
+        sessionData: {
+            detectedUrls: { 5: ['https://a.com/v/1.m3u8'] },
+            pageUrls: { 5: 'https://a.com' }
+        }
+    });
+    await h.ready;
+
+    const res = await h.bg.getAllDetectedUrls();
+    const tab = res.tabs.find(t => t.tabId === 5);
+    assert.ok(tab, '旧数据应被恢复');
+    assert.equal(tab.entries[0].origin, 'https://a.com');
 });
 
 test('Service Worker 与 content script 不再搬运数字数组', () => {

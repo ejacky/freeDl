@@ -114,7 +114,6 @@ function activityOf(tabId) {
 let detectReady = Promise.resolve();
 let flushTimer = null;
 let flushChain = Promise.resolve();
-const titledKeys = new Set();
 
 async function flushDetection() {
     await detectReady;
@@ -125,6 +124,7 @@ async function flushDetection() {
             entries[url] = {
                 origin: entry.origin || '',
                 title: entry.title || '',
+                docUrl: entry.docUrl || '',
                 lastSeen: entry.lastSeen || 0
             };
         }
@@ -202,34 +202,59 @@ function pruneDetection() {
 }
 
 // 该 (tab, origin) 首次出现时抓一次标题快照：跨站/关标签页后标题不会退化成当前页标题
-// 标题按「文档」抓：同站跳转/重载后 documentId 变了，才能拿到新页面的标题
-function ensureTitle(tabId, origin, documentId) {
-    if (!documentId && !origin) return;
+// 标题按「文档」抓：同站跳转/重载后 documentId 变了，才能拿到新页面的标题。
+// 抓到的标题要缓存下来：同一文档里后来才捕获的视频（滚动加载、清单 token 轮换）直接复用，
+// 否则这些条目永远没有标题，列表只能退化显示域名。
+const titleByKey = new Map();      // key → title
+const pendingTitles = new Set();   // 正在抓的 key，避免并发重复请求
+const TITLE_CACHE_MAX = 200;
 
-    const key = `${tabId}|${documentId || `origin:${origin}`}`;
-    if (titledKeys.has(key)) return;
-    titledKeys.add(key);
+function applyTitle(tabId, origin, documentId, docUrl, title) {
+    const perTab = detectedUrls.get(tabId);
+    if (!perTab) return;
+
+    let changed = false;
+    for (const entry of perTab.values()) {
+        if (entry.title) continue;
+        // SPA（如 X）documentId 不变但路由会变，所以优先按「文档 + 路由」匹配，
+        // 否则整站会共用第一次抓到的那条标题
+        if (docUrl ? entry.docUrl === docUrl
+            : documentId ? entry.documentId === documentId
+                : entry.origin === origin) {
+            entry.title = title;
+            changed = true;
+        }
+    }
+    if (changed) scheduleFlush();
+}
+
+function ensureTitle(tabId, origin, documentId, docUrl) {
+    if (!documentId && !docUrl && !origin) return;
+
+    const key = docUrl
+        ? `${tabId}|${docUrl}`
+        : `${tabId}|${documentId || `origin:${origin}`}`;
+
+    if (titleByKey.has(key)) {
+        applyTitle(tabId, origin, documentId, docUrl, titleByKey.get(key));
+        return;
+    }
+    if (pendingTitles.has(key)) return;
+    pendingTitles.add(key);
 
     chrome.tabs.get(tabId).then(tab => {
         const title = String(tab?.title || '').trim().slice(0, 120);
         if (!title) return;
-        const perTab = detectedUrls.get(tabId);
-        if (!perTab) return;
 
-        let changed = false;
-        for (const entry of perTab.values()) {
-            if (entry.title) continue;
-            // 有 documentId 时只填本文档的条目，避免把新页面标题盖到旧条目上
-            if (documentId ? entry.documentId === documentId : entry.origin === origin) {
-                entry.title = title;
-                changed = true;
-            }
+        titleByKey.set(key, title);
+        if (titleByKey.size > TITLE_CACHE_MAX) {
+            titleByKey.delete(titleByKey.keys().next().value);
         }
-        if (changed) scheduleFlush();
-    }).catch(() => {});
+        applyTitle(tabId, origin, documentId, docUrl, title);
+    }).catch(() => {}).finally(() => pendingTitles.delete(key));
 }
 
-function addUrl(tabId, url, pageUrl = '', documentId = '') {
+function addUrl(tabId, url, pageUrl = '', documentId = '', docUrl = '') {
     if (tabId <= 0 || !url) return;
 
     const isFirstForTab = !detectedUrls.has(tabId);
@@ -245,11 +270,12 @@ function addUrl(tabId, url, pageUrl = '', documentId = '') {
         origin: (existing && existing.origin) || origin || '',
         title: (existing && existing.title) || '',
         documentId: (existing && existing.documentId) || documentId || '',
+        docUrl: (existing && existing.docUrl) || docUrl || '',
         lastSeen: Date.now()
     });
 
     closedTabs.delete(tabId);
-    if (origin || documentId) ensureTitle(tabId, origin, documentId);
+    if (origin || documentId || docUrl) ensureTitle(tabId, origin, documentId, docUrl);
 
     pruneDetection();
     scheduleFlush();
@@ -287,6 +313,7 @@ async function restoreUrls() {
                     perTab.set(url, {
                         origin: (entry && entry.origin) || '',
                         title: (entry && entry.title) || '',
+                        docUrl: (entry && entry.docUrl) || '',
                         lastSeen: (entry && entry.lastSeen) || 0
                     });
                 }
@@ -364,7 +391,8 @@ function setupWebRequestListener() {
             const captured = isM3u8Url(details.url);
             noteRecentMedia(details.tabId, details.url, captured);
             if (captured && details.tabId > 0) {
-                addUrl(details.tabId, details.url, details.initiator || '', details.documentId || '');
+                addUrl(details.tabId, details.url, details.initiator || '',
+                    details.documentId || '', details.documentUrl || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -841,6 +869,23 @@ async function fetchKeyBase64(uri, tabId) {
     throw new Error(`密钥获取失败（${errors.join('；')}）`);
 }
 
+// 落盘前的最后一道兜底：页面标题里常见的 : ? / | 以及 Windows 保留名都会让
+// chrome.downloads.download 报「Invalid filename」
+function safeFileName(name) {
+    let out = String(name || '')
+        .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/^[.\s]+/, '')
+        .replace(/[.\s]+$/, '')
+        .trim()
+        .slice(0, 120)
+        .trim();
+
+    if (!out) return 'video';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(out)) out = `_${out}`;
+    return out;
+}
+
 async function startActualDownload(task) {
     const { url, videoName, tabId } = task;
 
@@ -874,7 +919,7 @@ async function startActualDownload(task) {
             seg.keyBase64 = keyCache.get(seg.keyUri);
         }
 
-        const filename = `${videoName}.mp4`;
+        const filename = `${safeFileName(videoName)}.mp4`;
         task.filename = filename;
         if (fetched.viaProxy && tabId) {
             await downloadViaContentScript(tabId, segments, filename, task);

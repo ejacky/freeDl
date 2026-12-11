@@ -560,3 +560,61 @@ test('validateM3u8：master 解析出变体与音轨的绝对地址', async () =
     assert.deepEqual(info.variantUrls, ['https://cdn.example.com/hls/720/index.m3u8']);
     assert.deepEqual(info.audioUrls, ['https://cdn.example.com/hls/audio/track.m3u8']);
 });
+
+test('pickRepresentative：最近活动优先，没有活动取最近捕获', () => {
+    const popup = loadPopup();
+
+    const picked = popup.pickRepresentative([
+        { url: 'a', lastActivity: 0, lastSeen: 300 },
+        { url: 'b', lastActivity: 500, lastSeen: 100 },
+        { url: 'c', lastActivity: 0, lastSeen: 900 }
+    ]);
+    assert.equal(picked.url, 'b');
+
+    const noActivity = popup.pickRepresentative([
+        { url: 'x', lastActivity: 0, lastSeen: 100 },
+        { url: 'y', lastActivity: 0, lastSeen: 700 }
+    ]);
+    assert.equal(noActivity.url, 'y');
+
+    assert.equal(popup.pickRepresentative([]), null);
+});
+
+test('canDrill / sortByRecency：下钻入口与详情层排序', () => {
+    const popup = loadPopup();
+
+    assert.equal(popup.canDrill(12, 1), true);
+    assert.equal(popup.canDrill(1, 1), false);
+    assert.equal(popup.canDrill(0, 0), false);
+
+    const sorted = popup.sortByRecency([
+        { url: 'a', lastActivity: 0, lastSeen: 100 },
+        { url: 'b', lastActivity: 300, lastSeen: 50 },
+        { url: 'c', lastActivity: 0, lastSeen: 900 }
+    ]);
+    assert.deepEqual(sorted.map((i) => i.url), ['b', 'c', 'a']);
+});
+
+test('formatRelativeTime：历史失败的相对时间', () => {
+    const popup = loadPopup();
+    const now = Date.parse('2026-12-11T12:00:00Z');
+
+    assert.equal(popup.formatRelativeTime(0, now), '');
+    assert.equal(popup.formatRelativeTime(now - 30 * 1000, now), '刚刚');
+    assert.equal(popup.formatRelativeTime(now - 5 * 60 * 1000, now), '5 分钟前');
+    assert.equal(popup.formatRelativeTime(now - 3 * 3600 * 1000, now), '3 小时前');
+    assert.equal(popup.formatRelativeTime(now - 2 * 86400 * 1000, now), '2 天前');
+    assert.equal(popup.formatRelativeTime(now - 40 * 86400 * 1000, now), '1 个月前');
+});
+
+test('statusLabel：本会话失败叫「下载失败」，历史失败叫「上次失败 · 时间」', () => {
+    const popup = loadPopup();
+    const now = Date.now();
+
+    assert.equal(popup.statusLabel({ status: 'failed', sessionFailed: true }, []), '下载失败');
+    assert.equal(
+        popup.statusLabel({ status: 'failed', sessionFailed: false, historyAt: now - 2 * 86400 * 1000 }, []),
+        '上次失败 · 2 天前'
+    );
+    assert.equal(popup.statusLabel({ status: 'failed' }, []), '下载失败');
+});

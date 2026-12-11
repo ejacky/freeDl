@@ -20,6 +20,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let allItems = []; // { url, duration, isMaster, tabId, pageUrl, status, percentage, dom }
     let currentVideoUrl = null;   // 「正在看的」那个视频
     let expandOthers = false;     // 其它来源默认折叠
+    let drillKey = null;          // 下钻中的来源组（点「12 个视频」进入）
     let onlyCurrentVideo = true;  // 当前来源内默认只显示正在播放的那条
     let activeTabIdCache = 0;
     let sourceGroups = [];
@@ -46,12 +47,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('toggleAllLink').addEventListener('click', (e) => {
         e.preventDefault();
         expandOthers = !expandOthers;
+        drillKey = null;
         renderVideoList();
     });
 
     document.getElementById('toggleCurrentLink').addEventListener('click', (e) => {
         e.preventDefault();
         onlyCurrentVideo = !onlyCurrentVideo;
+        drillKey = null;
         renderVideoList();
     });
 
@@ -156,6 +159,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             item.historyKey = key;
             const entry = key ? history[key] : null;
             item.baseStatus = baseStatusFromHistory(entry);
+            item.historyAt = entry && entry.ok === false ? (entry.at || 0) : 0;
+            item.sessionFailed = false;
             item.live = !!(entry && entry.live);
             item.errorMessage = entry && entry.ok === false ? (entry.error || '') : '';
             item.status = resolveStatus(item, queueByKey);
@@ -222,6 +227,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const next = nextBaseStatus(item.baseStatus, msg.outcome, msg.error);
         item.baseStatus = next.baseStatus;
         item.errorMessage = next.errorMessage;
+        // 本会话的终态覆盖历史：失败显示「下载失败」，其它情况不再提「上次失败」
+        item.sessionFailed = msg.outcome === 'failed';
+        item.historyAt = msg.outcome === 'failed' ? Date.now() : 0;
 
         if (msg.live) item.live = true;
         if (msg.filename) item.filename = msg.filename;
@@ -476,8 +484,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         const groups = groupItemsBySource(allItems);
         const primaryKeys = new Set(planPrimaryGroupKeys(groups, activeTabIdCache));
 
+        // 下钻中被钻的组没了（下载完 / 手动删完）→ 自动退回主列表
+        if (drillKey && !groups.some(g => g.key === drillKey)) drillKey = null;
+
+        if (drillKey) {
+            showDrillView(groups.find(g => g.key === drillKey));
+            updateCountAndToggles(groups, primaryKeys);
+            loadThumbsForVisible().catch(() => {});
+            return;
+        }
+
         const visible = [];
+        const totals = new Map();
         for (const group of groups) {
+            totals.set(group.key, group.items.length);
             const isPrimary = primaryKeys.has(group.key);
             if (!isPrimary && !expandOthers) continue;
             visible.push(...filterGroupItems(group, isPrimary));
@@ -489,7 +509,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (item.synthetic || isInFlightStatus(item.status)) visible.push(item);
         }
 
-        showAllVideos(visible);
+        showAllVideos(visible, totals);
         updateCountAndToggles(groups, primaryKeys);
 
         // 渲染之后再补缩略图，失败就保持占位
@@ -497,9 +517,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function filterGroupItems(group, isPrimary) {
-        if (!onlyCurrentVideo || !isPrimary) return group.items;
-        const current = group.items.find(i => i.url === currentVideoUrl);
-        return current ? [current] : group.items;
+        if (!onlyCurrentVideo) return group.items;
+
+        if (isPrimary) {
+            const current = group.items.find(i => i.url === currentVideoUrl);
+            return current ? [current] : group.items.slice(0, 1);
+        }
+
+        // 其它来源同样只显示一条：否则同一个页面在这里会摊成好几行，
+        // 而它在自己的标签页里只占一行（用户会以为重复了）
+        const best = pickRepresentative(group.items);
+        return best ? [best] : [];
     }
 
     function updateCountAndToggles(groups, primaryKeys) {
@@ -515,11 +543,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (otherGroups.length === 0) {
             othersLink.classList.add('hidden');
         } else {
-            const count = otherGroups.reduce((n, g) => n + g.items.length, 0);
             othersLink.classList.remove('hidden');
             othersLink.textContent = expandOthers
                 ? '收起其它来源'
-                : `其它来源 ${otherGroups.length} 个 · ${count} 个视频`;
+                : `其它来源 ${otherGroups.length} 个`;
         }
 
         const currentLink = document.getElementById('toggleCurrentLink');
@@ -531,7 +558,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    function showAllVideos(items) {
+    function showAllVideos(items, totals) {
         videoListDiv.innerHTML = '';
 
         const groups = new Map();
@@ -539,6 +566,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const key = item.sourceKey || `${item.tabId}|${item.pageUrl || ''}`;
             if (!groups.has(key)) {
                 groups.set(key, {
+                    key,
                     origin: item.sourceOrigin || item.pageUrl || '',
                     closed: !!item.sourceClosed,
                     items: []
@@ -553,7 +581,32 @@ document.addEventListener('DOMContentLoaded', async () => {
             label.className = 'source-label';
             label.title = group.origin;
             const name = group.origin ? extractDomain(group.origin) : '下载任务（页面已切走）';
-            label.innerHTML = `<span class="source-icon">📄</span> ${escapeHtml(name)} · ${group.items.length} 个视频${group.closed ? '（已关闭）' : ''}`;
+            const total = (totals && totals.get(group.key)) || group.items.length;
+            const drillable = canDrill(total, group.items.length);
+            label.innerHTML = `<span class="source-icon">📄</span> ${escapeHtml(name)} · ${total} 个视频${group.closed ? '（已关闭）' : ''}`;
+
+            if (drillable) {
+                // 有被折叠的条目 → 可下钻，进入该组详情层
+                label.classList.add('drillable');
+                label.setAttribute('role', 'button');
+                label.tabIndex = 0;
+                label.appendChild(Object.assign(document.createElement('span'), {
+                    className: 'drill-arrow',
+                    textContent: '›'
+                }));
+                const enter = () => {
+                    drillKey = group.key;
+                    renderVideoList();
+                };
+                label.addEventListener('click', enter);
+                label.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        enter();
+                    }
+                });
+            }
+
             videoListDiv.appendChild(label);
 
             const list = document.createElement('div');
@@ -569,6 +622,44 @@ document.addEventListener('DOMContentLoaded', async () => {
             videoListDiv.appendChild(list);
         }
 
+        videoInfoDiv.classList.remove('hidden');
+    }
+
+    // 下钻详情层：该来源的全部条目
+    function showDrillView(group) {
+        videoListDiv.innerHTML = '';
+
+        const head = document.createElement('div');
+        head.className = 'drill-header';
+
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'drill-back';
+        back.textContent = '← 返回';
+        back.addEventListener('click', () => {
+            drillKey = null;
+            renderVideoList();
+        });
+
+        const name = group.origin ? extractDomain(group.origin) : '下载任务（页面已切走）';
+        const title = document.createElement('span');
+        title.className = 'drill-title';
+        title.textContent = `📄 ${name} · ${group.items.length} 个视频${group.closed ? '（已关闭）' : ''}`;
+
+        head.appendChild(back);
+        head.appendChild(title);
+        videoListDiv.appendChild(head);
+
+        const list = document.createElement('div');
+        list.className = 'url-list';
+
+        sortByRecency(group.items).forEach((item, i) => {
+            const el = createItemDom(item, i + 1);
+            item.dom = el;
+            list.appendChild(el);
+        });
+
+        videoListDiv.appendChild(list);
         videoInfoDiv.classList.remove('hidden');
     }
 
@@ -871,6 +962,25 @@ function escapeHtml(value) {
     ));
 }
 
+// 有被折叠的条目才可下钻
+function canDrill(total, shown) {
+    return Number(total) > Number(shown);
+}
+
+// 详情层排序：最近活动 > 最近捕获
+function sortByRecency(items) {
+    return (items || []).slice().sort((a, b) =>
+        ((b.lastActivity || 0) - (a.lastActivity || 0)) ||
+        ((b.lastSeen || 0) - (a.lastSeen || 0))
+    );
+}
+
+// 组内最有代表性的一条：最近活动优先，没有活动就看最近捕获
+function pickRepresentative(items) {
+    if (!items || items.length === 0) return null;
+    return sortByRecency(items)[0];
+}
+
 // 同一页面的多个视频标题相同，用序号区分（序号只用于显示，不进文件名）
 function composeDisplayNames(items) {
     const counts = new Map();
@@ -947,6 +1057,21 @@ function resolveStatus(item, queueByKey) {
     return item.baseStatus || 'available';
 }
 
+// 相对时间：给「上次失败」这类历史状态用
+function formatRelativeTime(ts, now = Date.now()) {
+    if (!ts) return '';
+    const diff = Math.max(0, now - ts);
+    const min = Math.floor(diff / 60000);
+    if (min < 1) return '刚刚';
+    if (min < 60) return `${min} 分钟前`;
+    const hours = Math.floor(min / 60);
+    if (hours < 24) return `${hours} 小时前`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days} 天前`;
+    const months = Math.floor(days / 30);
+    return months < 12 ? `${months} 个月前` : `${Math.floor(months / 12)} 年前`;
+}
+
 function statusLabel(item, queue) {
     switch (item.status) {
         case 'unsupported': return '暂不支持';
@@ -959,7 +1084,12 @@ function statusLabel(item, queue) {
         }
         case 'cancelling': return '取消中…';
         case 'interrupted': return '已中断';
-        case 'failed': return '下载失败';
+        case 'failed': {
+            // 本会话里刚失败的叫「下载失败」；从下载历史带出来的是「上次失败 · N 前」
+            if (item.sessionFailed) return '下载失败';
+            const when = item.historyAt ? formatRelativeTime(item.historyAt) : '';
+            return when ? `上次失败 · ${when}` : '下载失败';
+        }
         case 'downloaded': return item.live ? '已下载（直播）' : '已下载';
         default: return '可下载';
     }

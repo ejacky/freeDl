@@ -580,3 +580,52 @@ body {
     line-height: 14px;
     white-space: nowrap;
 }
+/* ===== 来源下钻（点「12 个视频」进入） ===== */
+.source-label.drillable {
+    cursor: pointer;
+    color: #2563EB;
+}
+
+.source-label.drillable:hover {
+    background: #EFF6FF;
+}
+
+.drill-arrow {
+    margin-left: auto;
+    font-size: 14px;
+    line-height: 1;
+    color: #9CA3AF;
+}
+
+.drill-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 0;
+    position: sticky;
+    top: 0;
+    background: var(--bg-secondary);
+    z-index: 2;
+}
+
+.drill-back {
+    border: 1px solid #D1D5DB;
+    background: #fff;
+    color: #374151;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.drill-back:hover {
+    background: #F3F4F6;
+}
+
+.drill-title {
+    font-size: 11px;
+    color: #6B7280;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

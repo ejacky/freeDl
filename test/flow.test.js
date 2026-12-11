@@ -330,3 +330,70 @@ test('Service Worker 与 content script 不再搬运数字数组', () => {
     assert.ok(!content.includes('Array.from(new Uint8Array'), 'content script 不应再用数字数组传二进制');
     assert.ok(!bg.includes('Array.from(new Uint8Array'), 'SW 不应再用数字数组解析二进制');
 });
+
+test('同一文档里后捕获的视频也能拿到标题（滚动加载 / token 轮换）', async () => {
+    const h = createHarness();
+    h.chrome.tabs.get = async (id) => ({ id, url: 'https://x.com/a/1', title: '某个页面标题' });
+    const onRequest = h.chrome.webRequest.onBeforeRequest;
+
+    onRequest._emit({
+        type: 'xmlhttprequest', tabId: 5, documentId: 'doc1',
+        url: 'https://v.twimg.com/pl/avc1/640x360/1.m3u8', initiator: 'https://x.com'
+    }, {});
+    await h.settle(3);
+
+    onRequest._emit({
+        type: 'xmlhttprequest', tabId: 5, documentId: 'doc1',
+        url: 'https://v.twimg.com/pl/avc1/640x360/2.m3u8', initiator: 'https://x.com'
+    }, {});
+    await h.settle(3);
+
+    const res = await h.bg.getAllDetectedUrls();
+    const titles = res.tabs[0].entries.map((e) => e.title);
+    assert.deepEqual(titles, ['某个页面标题', '某个页面标题']);
+});
+
+test('落盘文件名：标题里的非法字符与 Windows 保留名会被处理', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+
+    const task = makeTask('https://cdn.example.com/v/index.m3u8');
+    task.videoName = 'Breaking: 标题/含?非法*字符';
+    await h.bg.startActualDownload(task);
+
+    const name = h.downloads.calls[0].filename;
+    assert.ok(!/[\/:*?"<>|]/.test(name), `文件名仍有非法字符: ${name}`);
+    assert.ok(name.endsWith('.mp4'));
+
+    for (const [raw, want] of [['CON', '_CON.mp4'], ['   ', 'video.mp4']]) {
+        const t = makeTask('https://cdn.example.com/v/index.m3u8');
+        t.videoName = raw;
+        await h.bg.startActualDownload(t);
+        assert.equal(h.downloads.calls.at(-1).filename, want);
+    }
+});
+
+test('SPA 路由变化：同一 documentId 下按路由分别取标题（X 首页 → 推文）', async () => {
+    const h = createHarness();
+    await h.ready;
+    const ev = h.chrome.webRequest.onBeforeRequest;
+
+    h.chrome.tabs.get = async (id) => ({ id, url: 'https://x.com/home', title: '主页 / X' });
+    ev._emit({
+        type: 'xmlhttprequest', tabId: 5, documentId: 'doc1', documentUrl: 'https://x.com/home',
+        url: 'https://v.twimg.com/a/pl/avc1/640x360/home1.m3u8', initiator: 'https://x.com'
+    }, {});
+    await h.settle(3);
+
+    h.chrome.tabs.get = async (id) => ({ id, url: 'https://x.com/u/status/1', title: '推文标题' });
+    ev._emit({
+        type: 'xmlhttprequest', tabId: 5, documentId: 'doc1', documentUrl: 'https://x.com/u/status/1',
+        url: 'https://v.twimg.com/a/pl/avc1/640x360/tweet1.m3u8', initiator: 'https://x.com'
+    }, {});
+    await h.settle(3);
+
+    const res = await h.bg.getAllDetectedUrls();
+    const titles = res.tabs[0].entries.map((e) => e.title).sort();
+    assert.deepEqual(titles, ['主页 / X', '推文标题']);
+});

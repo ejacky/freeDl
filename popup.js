@@ -382,7 +382,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             const sourceLabel = document.createElement('div');
             sourceLabel.className = 'source-label';
             sourceLabel.title = group.pageUrl;
-            const domain = extractDomain(group.pageUrl);
+            const domain = String(group.pageUrl).startsWith('tab:')
+                ? '下载任务（页面已切走）'
+                : extractDomain(group.pageUrl);
             sourceLabel.innerHTML = `<span class="source-icon">📄</span> ${domain}`;
             videoListDiv.appendChild(sourceLabel);
 
@@ -791,6 +793,7 @@ function nextBaseStatus(currentBase, outcome, error) {
 function pickCurrentVideoUrl(items) {
     let best = null;
     for (const item of items) {
+        if (item.synthetic) continue;   // 页面已切走的任务不参与「当前视频」评选
         if (!best) { best = item; continue; }
         const a = item.lastActivity || 0;
         const b = best.lastActivity || 0;

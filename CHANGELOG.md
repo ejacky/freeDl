@@ -1,5 +1,27 @@
 # Changelog
 
+## [2026-12-11] — 渲染层首次有自动化覆盖（阶段 3 第一步）
+
+### 为什么
+最近几轮的 bug（`key is not defined`、折叠行、下钻）**全部出在渲染层**，而它此前 0 覆盖：
+`renderVideoList` / `showAllVideos` / `createItemDom` 都在 `DOMContentLoaded` 闭包里，`node --test` 够不到。
+
+### 做法
+- 引入 `happy-dom`（dev 依赖）
+- `test/dom.test.js`：用 **真实的 popup.html** 建 DOM，按 html 里的脚本顺序执行 `shared/*` + `popup.js`，
+  用假的 `chrome.*` 驱动一次完整的 `detectVideo → render`，然后对真实 DOM 断言
+- 不引入 store/view 重构也能先覆盖：只要能启动 popup，就能断言渲染结果
+
+### 覆盖
+1. 主列表默认只显示当前视频；组标题带总数、可下钻、有 `›` 箭头
+2. 点组标题进入下钻层看到全部条目，点「← 返回」回到主列表
+3. 单视频的组不可下钻
+
+### 现状
+83 个用例（80 + 3），`npm test` 仍先跑 `tsc --noEmit`。
+
+---
+
 ## [2026-12-11] — 类型护栏（阶段 1，不改运行时代码）
 
 ### 加了什么

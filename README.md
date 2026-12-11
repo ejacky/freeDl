@@ -43,19 +43,27 @@ FreeDl 是一款 Chrome Manifest V3 扩展，用于检测并下载网页中的 m
 ```
 freeDI/
 ├── manifest.json      # 扩展配置文件（Manifest V3）
-├── background.js      # 后台 Service Worker：URL 检测 + 队列调度
+├── background.js      # Service Worker 入口：importScripts + webRequest + 启动副作用
 ├── content.js         # 内容脚本：在页面上下文代取播放列表与分片
 ├── popup.html         # 扩展弹窗界面
-├── popup.js           # 弹窗逻辑：检测、选择、启动下载
+├── popup.js           # 弹窗：DOM 编排、检测与下载动作
 ├── popup.css          # 弹窗样式
 ├── offscreen.html     # Offscreen 文档入口
-├── offscreen.js       # 分片下载与 Blob 组装
+├── offscreen.js       # 分片下载、AES-128 解密与 Blob 组装
+├── shared/            # 纯逻辑，浏览器与 Node 共用（命名空间 IIFE + 双导出）
+│   ├── protocol.js    #   消息 action 常量（按方向分组）
+│   ├── base64.js      #   编解码
+│   ├── url.js         #   URL 解析、来源归一化、分辨率提取
+│   ├── m3u8.js        #   m3u8 解析：分片/密钥/IV、master 变体、时长、音轨
+│   └── media-key.js   #   同一视频的识别键（SW 与 popup 共用）
 ├── test/              # 零依赖测试（node --test）
 ├── package.json       # 仅用于跑测试，无运行时依赖
 ├── icons/             # 扩展图标
 ├── README.md          # 本文件
 └── CHANGELOG.md       # 开发日志
 ```
+
+**加载顺序**（改文件时务必同步）：`background.js` 顶部的 `importScripts(...)`、`popup.html` 与 `offscreen.html` 的 `<script>`、以及 `manifest.json` 的 `content_scripts[].js`。顺序漂移会被 `test/assets.test.js` 拦下。
 
 ## 技术架构
 

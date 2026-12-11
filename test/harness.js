@@ -7,6 +7,15 @@ const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..');
 
+// 从入口文件的 importScripts(...) 抽取共享模块路径与顺序
+function importScriptsOf(source) {
+    const out = [];
+    for (const call of source.matchAll(/importScripts\(([\s\S]*?)\)/g)) {
+        for (const p of call[1].matchAll(/['"]([^'"]+)['"]/g)) out.push(p[1]);
+    }
+    return out;
+}
+
 function makeEvent() {
     const listeners = [];
     return {
@@ -227,9 +236,11 @@ function createHarness(options = {}) {
 };`;
 
     vm.createContext(sandbox);
-    // background.js 顶部有 importScripts('media-key.js')，这里按同样顺序先把共用模块载入
-    const mediaKeySrc = fs.readFileSync(path.join(ROOT, 'media-key.js'), 'utf8');
-    vm.runInContext(mediaKeySrc, sandbox, { filename: 'media-key.js' });
+    // 共享模块与其顺序从 background.js 的 importScripts 抽取（单一真源，避免与真实加载顺序漂移）
+    for (const rel of importScriptsOf(source)) {
+        const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        vm.runInContext(code, sandbox, { filename: rel });
+    }
     vm.runInContext(source + exportHook, sandbox, { filename: 'background.js' });
 
     const harness = {

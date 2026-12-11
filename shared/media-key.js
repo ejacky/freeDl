@@ -72,3 +72,5 @@
 
     global.FreeDlMedia = { looksLikeIdSegment, idToken, mediaKeyFor, normalizeVideoUrl, historyKeyFor };
 })(typeof globalThis !== 'undefined' ? globalThis : self);
+
+if (typeof module === 'object' && module.exports) module.exports = globalThis.FreeDlMedia;

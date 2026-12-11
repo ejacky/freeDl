@@ -9,7 +9,6 @@ const vm = require('node:vm');
 const ROOT = path.join(__dirname, '..');
 
 function loadOffscreen() {
-    const src = fs.readFileSync(path.join(ROOT, 'offscreen.js'), 'utf8');
     const listeners = [];
     const sandbox = {
         chrome: {
@@ -32,7 +31,14 @@ function loadOffscreen() {
         window: { addEventListener: () => {} }
     };
     vm.createContext(sandbox);
-    vm.runInContext(`${src}\n;globalThis.__off = { decryptBytes, hexToBytes };`, sandbox, { filename: 'offscreen.js' });
+
+    // 按 offscreen.html 的脚本顺序加载（含 shared/*），再追加测试钩子
+    const html = fs.readFileSync(path.join(ROOT, 'offscreen.html'), 'utf8');
+    const scripts = [...html.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+    for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox, { filename: rel });
+    }
+    vm.runInContext(';globalThis.__off = { decryptBytes, hexToBytes };', sandbox, { filename: 'test-hook.js' });
 
     assert.equal(listeners.length, 1, 'offscreen 应注册一个消息监听器');
     return { listener: listeners[0], api: sandbox.__off };

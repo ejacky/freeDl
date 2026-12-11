@@ -1,5 +1,32 @@
 # Changelog
 
+## [2026-12-11] — 重构：shared 层、协议常量化、结构守卫（行为不变）
+
+### 做了什么
+- **新增 `shared/`**：`protocol.js`（15 个 action 常量）、`base64.js`、`url.js`、`m3u8.js`（解析 + 元信息，11 个导出）；`media-key.js` 从根目录移入
+- **消除重复**：base64 两份 → 一份；URL 解析两套 → 一套；popup 里 6 个纯转发函数删除；所有 `action: '...'` 改为 `MSG.*`
+- **删除死代码**：`URL_STORAGE_KEY`、`content.js` 的 `getVideoThumbs`（已被 `scripting.executeScript` 取代）、`clearOtherSources` 处理器、background 未使用的 `normalizeVideoUrl` 解构
+- **新增 `test/assets.test.js`**：钉住 manifest / html / `importScripts` 的引用与顺序、`shared/*` 的纯净性、以及「浏览器全局导出的 key === require 的 key」
+
+### 规模
+```
+background.js 1325 → 1165    popup.js 1561 → 1451
+content.js     154 →   69    shared/ 新增 4 个模块（327 行）
+```
+
+### 为什么
+基线是 3.4k 行、单文件 1300+ 行、14 个分节。拆分的边界按「是否有状态」划：`shared/` 全是纯逻辑（零 chrome/DOM 依赖，可 `require`），有状态的部分留在入口。
+
+### 怎么保证没改行为
+- 73 个用例全绿（原 68 + 守卫 5）
+- 规则逐字搬移：`parseM3U8`、`parseKeyLine`、`RE` 判定一个字符没动
+- 手动冒烟：加载已解压 → SW 控制台无红字 → 检测/下载/AES-128/缩略图
+
+### 未完成
+- popup 纯函数区（约 540 行）与 background 四拆未做；前置是先把可变状态收敛成模块自持
+
+---
+
 ## [2026-12-11] — 支持 AES-128 加密的 HLS
 
 ### 现象

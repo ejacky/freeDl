@@ -1,9 +1,12 @@
-// popup.js
+// popup.js - popup realm 里唯一的 classic script（scripts 见 popup.html 的加载顺序）
 const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
-const URL_STORAGE_KEY = 'detectedUrls';
+const MSG = FreeDlMsg;
+const { resolutionOf, resolutionLabel, RESOLUTION_RE, resolveUrl } = FreeDlUrl;
+const { formatDuration, parseDurationSeconds, collectVariantUrls, collectAudioUrls, detectAudioOnly } = FreeDlM3u8;
+const { mediaKeyFor, idToken, historyKeyFor, normalizeVideoUrl } = FreeDlMedia;
 
 document.addEventListener('DOMContentLoaded', async () => {
     const statusDiv = document.getElementById('status');
@@ -179,7 +182,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             warn('Progress port connect failed:', e);
         }
 
-        chrome.runtime.sendMessage({ action: 'checkDownloadStatus' }, (res) => {
+        chrome.runtime.sendMessage({ action: MSG.checkDownloadStatus }, (res) => {
             if (res?.isDownloading && res.queue) {
                 applyQueueState(res.queue);
             }
@@ -315,7 +318,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         thumbAttempted.clear();
         clearListDom();
         try {
-            const res = await chrome.runtime.sendMessage({ action: 'getAllDetectedUrls' });
+            const res = await chrome.runtime.sendMessage({ action: MSG.getAllDetectedUrls });
 
             if (!res || res.success === false) {
                 showStatus(`检测失败：${(res && res.error) || '后台无响应'}`, 'error');
@@ -747,7 +750,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // 在途任务 → 取消
         if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
             const res = await chrome.runtime
-                .sendMessage({ action: 'cancelDownload', taskId: item.taskId || item.url })
+                .sendMessage({ action: MSG.cancelDownload, taskId: item.taskId || item.url })
                 .catch(() => null);
             if (res?.success === false) showStatus(res.error || '取消失败', 'error');
             else showStatus('已取消下载', 'info');
@@ -761,7 +764,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const videoName = item.baseName || await getDefaultVideoName(item);
 
             const res = await chrome.runtime.sendMessage({
-                action: 'downloadM3U8',
+                action: MSG.downloadM3U8,
                 m3u8Url: item.url,
                 videoName,
                 tabId
@@ -795,11 +798,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (inFlight) {
                 // 先取消再删行，避免「行没了但还在后台下载」
                 await chrome.runtime
-                    .sendMessage({ action: 'cancelDownload', taskId: item.taskId || item.url })
+                    .sendMessage({ action: MSG.cancelDownload, taskId: item.taskId || item.url })
                     .catch(() => {});
             }
             await chrome.runtime.sendMessage({
-                action: 'deleteDetectedUrl',
+                action: MSG.deleteDetectedUrl,
                 // 按 mediaKey 跨标签页删：同一视频的码率/音轨副本要一起走，否则下次打开会复活
                 mediaKey: item.mediaKey || mediaKeyFor(item.url),
                 targetUrl: item.url
@@ -909,43 +912,10 @@ function sanitizeFileName(name) {
 // ========== 播放列表校验与视频归并 ==========
 // 下面这些函数放在顶层（不在 DOMContentLoaded 回调里），方便用 node --test 直接测。
 
-const RESOLUTION_RE = /(\d{2,4})x(\d{2,4})/;
 const AUDIO_SEGMENT_RE = /^(mp4a|audio|aac|opus|mp3|heaac)$/i;
 
 const MAX_VALIDATE_PER_GROUP = 3;
 const VALIDATE_CONCURRENCY = 6;
-
-function formatDuration(sec) {
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = Math.floor(sec % 60);
-    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
-// 只算数值：展示用 formatDuration，匹配用这个，避免「解析展示串」的有损往返
-function parseDurationSeconds(lines) {
-    let total = 0;
-    for (const line of lines) {
-        if (!line.startsWith('#EXTINF:')) continue;
-        const m = line.match(/#EXTINF:([\d.]+)/);
-        if (m) total += parseFloat(m[1]) || 0;
-    }
-    return total;
-}
-
-// 与 SW 共用同一套识别逻辑（media-key.js）
-function normalizeVideoUrl(url) {
-    return FreeDlMedia.normalizeVideoUrl(url);
-}
-
-function resolveAgainst(ref, base) {
-    try {
-        return new URL(ref, base).href;
-    } catch {
-        return null;
-    }
-}
 
 // 路径里带 mp4a / audio / aac 这类目录段 → 音轨清单
 function isAudioPath(url) {
@@ -955,45 +925,6 @@ function isAudioPath(url) {
     } catch {
         return false;
     }
-}
-
-function resolutionOf(url) {
-    try {
-        const m = new URL(url).pathname.match(RESOLUTION_RE);
-        return m ? Number(m[1]) * Number(m[2]) : 0;
-    } catch {
-        return 0;
-    }
-}
-
-function resolutionLabel(url) {
-    try {
-        const m = new URL(url).pathname.match(RESOLUTION_RE);
-        return m ? `${m[1]}×${m[2]}` : '';
-    } catch {
-        return '';
-    }
-}
-
-// 与 SW 共用同一套识别逻辑（media-key.js）
-function looksLikeIdSegment(seg) {
-    return FreeDlMedia.looksLikeIdSegment(seg);
-}
-
-function groupKeyFor(url) {
-    return FreeDlMedia.mediaKeyFor(url);
-}
-
-function mediaKeyFor(url) {
-    return FreeDlMedia.mediaKeyFor(url);
-}
-
-function idToken(url) {
-    return FreeDlMedia.idToken(url);
-}
-
-function historyKeyFor(url) {
-    return FreeDlMedia.historyKeyFor(url);
 }
 
 // 历史记录 → 基础状态（与队列无关的那一层）
@@ -1329,47 +1260,6 @@ function sortCandidates(members) {
     });
 }
 
-function collectVariantUrls(lines, base) {
-    const urls = [];
-    for (let i = 0; i < lines.length; i++) {
-        if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
-        for (let j = i + 1; j < lines.length; j++) {
-            const line = lines[j];
-            if (!line || line.startsWith('#')) continue;
-            const abs = resolveAgainst(line, base);
-            if (abs) urls.push(abs);
-            break;
-        }
-    }
-    return urls;
-}
-
-function collectAudioUrls(lines, base) {
-    const urls = [];
-    for (const line of lines) {
-        if (!line.startsWith('#EXT-X-MEDIA:') || !/TYPE=AUDIO/i.test(line)) continue;
-        const m = line.match(/URI="([^"]+)"/) || line.match(/URI=([^,\s]+)/);
-        if (!m) continue;
-        const abs = resolveAgainst(m[1], base);
-        if (abs) urls.push(abs);
-    }
-    return urls;
-}
-
-// 内容侧判断音轨清单：init 段或首个分片是 .aac/.m4a/.mp3
-function detectAudioOnly(lines, base) {
-    for (const line of lines) {
-        if (!line.startsWith('#EXT-X-MAP:')) continue;
-        const m = line.match(/URI="?([^"\s,]+)"?/);
-        if (m && /\.(aac|m4a|mp3)(\?|$)/i.test(m[1])) return true;
-    }
-    for (const line of lines) {
-        if (!line || line.startsWith('#')) continue;
-        return /\.(aac|m4a|mp3)(\?|$)/i.test(line);
-    }
-    return false;
-}
-
 // master 本身没有片段：取一个子清单算时长，失败就保持 0（界面退回「主播放列表」）
 async function fetchVariantDurationSec(url) {
     try {
@@ -1504,7 +1394,7 @@ async function mapLimit(items, limit, worker) {
 async function collectVideos(flat) {
     const groups = new Map();
     for (const entry of flat) {
-        const key = groupKeyFor(entry.url);
+        const key = mediaKeyFor(entry.url);
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(entry);
     }

@@ -1,7 +1,11 @@
 // offscreen.js - 分片下载与 Blob 组装（唯一能创建 Blob URL 的上下文）
+// 依赖 shared/protocol.js、shared/base64.js（见 offscreen.html 的加载顺序）
 const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
+
+const MSG = FreeDlMsg;
+const { base64ToBytes } = FreeDlBase64;
 
 const BATCH_SIZE = 5;
 const SEGMENT_TIMEOUT_MS = 30000;
@@ -13,10 +17,10 @@ let proxyBuffer = null; // { taskId, parts: Uint8Array[], size }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.action) {
-        case 'startStreamDownload':
+        case MSG.startStreamDownload:
             return startStreamDownload(message, sendResponse);
 
-        case 'cancelStreamDownload':
+        case MSG.cancelStreamDownload:
             // 只取消匹配的任务，避免误杀后来者
             if (message.taskId && currentTaskId && message.taskId !== currentTaskId) {
                 sendResponse({ success: true, ignored: true });
@@ -26,24 +30,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             sendResponse({ success: true });
             return true;
 
-        case 'beginProxyTask':
+        case MSG.beginProxyTask:
             proxyBuffer = { taskId: message.taskId, parts: [], size: 0 };
             sendResponse({ success: true });
             return true;
 
-        case 'appendProxyChunks':
+        case MSG.appendProxyChunks:
             appendProxyChunks(message, sendResponse);
             return true;
 
-        case 'finishProxyTask':
+        case MSG.finishProxyTask:
             return finishProxyTask(message, sendResponse);
 
-        case 'abortProxyTask':
+        case MSG.abortProxyTask:
             if (proxyBuffer && proxyBuffer.taskId === message.taskId) proxyBuffer = null;
             sendResponse({ success: true });
             return true;
 
-        case 'cleanupBlobUrls':
+        case MSG.cleanupBlobUrls:
             handleCleanupBlobUrls(message.blobUrls);
             sendResponse({ success: true });
             return true;
@@ -282,13 +286,6 @@ function finishProxyTask(message, sendResponse) {
     return true;
 }
 
-function base64ToBytes(base64) {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
-}
-
 // ========== Helpers ==========
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -297,7 +294,7 @@ function sleep(ms) {
 function sendProgress(data) {
     try {
         chrome.runtime.sendMessage({
-            action: 'streamDownloadProgress',
+            action: MSG.streamDownloadProgress,
             data
         }).catch(() => {});
     } catch {}

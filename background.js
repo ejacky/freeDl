@@ -1,11 +1,23 @@
 // background.js - Chrome Extension Service Worker
+// 注意：本文件是 SW realm 里唯一的 classic script，顶层声明不会与其它文件冲突。
+// 新增共享模块一律放 shared/，用 (function(global){…})(globalThis) 命名空间 IIFE 暴露。
+importScripts(
+    'shared/protocol.js',
+    'shared/base64.js',
+    'shared/url.js',
+    'shared/m3u8.js',
+    'shared/media-key.js'
+);
+
 const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
-// 与 popup 共用「同一个视频」的识别逻辑（MV3 非 module 的 SW 用 importScripts 加载）
-importScripts('media-key.js');
-const { idToken, mediaKeyFor, normalizeVideoUrl } = FreeDlMedia;
+const MSG = FreeDlMsg;
+const { bytesToBase64 } = FreeDlBase64;
+const { resolveUrl, normalizeOrigin } = FreeDlUrl;
+const { idToken, mediaKeyFor } = FreeDlMedia;
+const { isMasterPlaylist, parseM3U8, parseKeyLine, ivFromSequence, resolveMasterPlaylist } = FreeDlM3u8;
 
 // ========== Offscreen Document ==========
 let offscreenDocument = null;
@@ -98,15 +110,6 @@ function activityOf(tabId) {
 }
 
 // ========== 检测结果的持久化与淘汰 ==========
-
-function normalizeOrigin(value) {
-    if (!value) return '';
-    try {
-        return new URL(value).origin;
-    } catch {
-        return '';
-    }
-}
 
 let detectReady = Promise.resolve();
 let flushTimer = null;
@@ -528,7 +531,7 @@ async function restoreQueue() {
                 errorMessage: '浏览器回收了后台进程，下载已中断，可重试'
             });
             try {
-                await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
+                await chrome.runtime.sendMessage({ action: MSG.cancelStreamDownload });
             } catch {}
         }
     } catch (e) {
@@ -542,13 +545,13 @@ async function restoreQueue() {
 // ========== Message Handlers ==========
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.action) {
-        case 'getAllDetectedUrls':
+        case MSG.getAllDetectedUrls:
             getAllDetectedUrls()
                 .then(result => sendResponse(result))
                 .catch(err => sendResponse({ success: false, error: err.message }));
             return true;
 
-        case 'deleteDetectedUrl': {
+        case MSG.deleteDetectedUrl: {
             // 按 mediaKey 跨标签页删：同一视频的 master/变体/音轨要一起走，否则下次打开会「复活」
             const { mediaKey, targetUrl } = message;
             for (const [, perTab] of detectedUrls) {
@@ -569,24 +572,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
         }
 
-        case 'clearOtherSources': {
-            // 跨站保留需要出口：只留指定的来源
-            const keep = new Set(Array.isArray(message.keepOrigins) ? message.keepOrigins : []);
-            for (const [tabId, perTab] of [...detectedUrls]) {
-                for (const [url, entry] of [...perTab]) {
-                    if (!keep.has(entry.origin)) perTab.delete(url);
-                }
-                if (perTab.size === 0) {
-                    detectedUrls.delete(tabId);
-                    closedTabs.delete(tabId);
-                }
-            }
-            scheduleFlush();
-            sendResponse({ success: true });
-            return true;
-        }
-
-        case 'downloadM3U8': {
+        case MSG.downloadM3U8: {
             const url = message.m3u8Url;
             if (!url) {
                 sendResponse({ success: false, error: '缺少播放列表地址' });
@@ -603,14 +589,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
         }
 
-        case 'checkDownloadStatus':
+        case MSG.checkDownloadStatus:
             sendResponse({
                 isDownloading: downloadQueue.length > 0,
                 queue: queueSnapshot()
             });
             return true;
 
-        case 'cancelDownload':
+        case MSG.cancelDownload:
             cancelDownload(message.taskId)
                 .then(() => sendResponse({ success: true }))
                 .catch(err => sendResponse({ success: false, error: err.message }));
@@ -620,7 +606,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // offscreen 的进度通道（与上面的动作通道分开，互不干扰）
 chrome.runtime.onMessage.addListener((message, sender) => {
-    if (message.action !== 'streamDownloadProgress') return false;
+    if (message.action !== MSG.streamDownloadProgress) return false;
     if (sender.id !== chrome.runtime.id) return false;
     handleOffscreenProgress(message.data);
     return false;
@@ -779,11 +765,6 @@ function withTimeout(promise, ms, label = '操作') {
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-// 用内容判断，而不是用解析结果的形状判断：master playlist 解析不出片段
-function isMasterPlaylist(content) {
-    return /^\s*#EXT-X-STREAM-INF:/m.test(content);
-}
-
 // 直连（带 cookie）→ content script 代理（带页面 Referer）。两条都失败时把原因一起抛出
 async function fetchPlaylistText(url, tabId) {
     const errors = [];
@@ -809,7 +790,7 @@ async function fetchPlaylistText(url, tabId) {
     if (tabId) {
         try {
             const res = await withTimeout(
-                chrome.tabs.sendMessage(tabId, { action: 'fetchM3U8', url }),
+                chrome.tabs.sendMessage(tabId, { action: MSG.fetchM3U8, url }),
                 PLAYLIST_TIMEOUT_MS,
                 '代理请求'
             );
@@ -846,7 +827,7 @@ async function fetchKeyBase64(uri, tabId) {
     if (tabId) {
         try {
             const res = await withTimeout(
-                chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: uri }),
+                chrome.tabs.sendMessage(tabId, { action: MSG.fetchSegment, url: uri }),
                 SEGMENT_TIMEOUT_MS,
                 '密钥请求'
             );
@@ -858,15 +839,6 @@ async function fetchKeyBase64(uri, tabId) {
     }
 
     throw new Error(`密钥获取失败（${errors.join('；')}）`);
-}
-
-function bytesToBase64(bytes) {
-    const CHUNK = 0x8000;
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-    return btoa(binary);
 }
 
 async function startActualDownload(task) {
@@ -970,40 +942,14 @@ async function cancelDownload(taskId) {
     sendQueueUpdate();
 
     try {
-        await chrome.runtime.sendMessage({ action: 'cancelStreamDownload', taskId });
+        await chrome.runtime.sendMessage({ action: MSG.cancelStreamDownload, taskId });
     } catch {}
     try {
-        await chrome.runtime.sendMessage({ action: 'abortProxyTask', taskId });
+        await chrome.runtime.sendMessage({ action: MSG.abortProxyTask, taskId });
     } catch {}
 }
 
 // ========== Download Transports ==========
-function resolveMasterPlaylist(content, baseUrl) {
-    const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
-    const variants = [];
-    let lastStreamInfo = null;
-
-    for (const line of lines) {
-        if (line.startsWith('#EXT-X-STREAM-INF:')) {
-            lastStreamInfo = line;
-        } else if (!line.startsWith('#') && lastStreamInfo) {
-            const bandwidthMatch = lastStreamInfo.match(/BANDWIDTH=(\d+)/);
-            const variantUrl = resolveUrl(line, baseUrl);
-            if (variantUrl) {
-                variants.push({
-                    url: variantUrl,
-                    bandwidth: bandwidthMatch ? parseInt(bandwidthMatch[1], 10) : 0
-                });
-            }
-            lastStreamInfo = null;
-        }
-    }
-
-    if (variants.length === 0) return null;
-    variants.sort((a, b) => b.bandwidth - a.bandwidth);
-    return variants[0].url;
-}
-
 async function sendToOffscreen(message, timeoutMs = 60000) {
     let res;
     try {
@@ -1018,7 +964,7 @@ async function sendToOffscreen(message, timeoutMs = 60000) {
 // 防盗链分片：页面上下文取字节（base64）→ offscreen 组装
 async function downloadViaContentScript(tabId, segments, filename, task) {
     await getOrCreateOffscreenDocument();
-    await sendToOffscreen({ action: 'beginProxyTask', taskId: task.taskId });
+    await sendToOffscreen({ action: MSG.beginProxyTask, taskId: task.taskId });
 
     let completed = 0;
 
@@ -1029,7 +975,7 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
             const batch = segments.slice(i, i + PROXY_BATCH_SIZE);
             const results = await Promise.allSettled(batch.map(seg =>
                 withTimeout(
-                    chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: seg.url }),
+                    chrome.tabs.sendMessage(tabId, { action: MSG.fetchSegment, url: seg.url }),
                     SEGMENT_TIMEOUT_MS,
                     '分片请求'
                 ).then(res => {
@@ -1060,7 +1006,7 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
             }
 
             const appended = await sendToOffscreen({
-                action: 'appendProxyChunks',
+                action: MSG.appendProxyChunks,
                 taskId: task.taskId,
                 chunks
             });
@@ -1084,12 +1030,12 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
             }
         }
 
-        const res = await sendToOffscreen({ action: 'finishProxyTask', taskId: task.taskId }, 5 * 60 * 1000);
+        const res = await sendToOffscreen({ action: MSG.finishProxyTask, taskId: task.taskId }, 5 * 60 * 1000);
         if (!res.success || !res.blobUrl) throw new Error(res.error || '组装文件失败');
 
         await saveBlobUrl(res.blobUrl, filename, task);
     } catch (error) {
-        await sendToOffscreen({ action: 'abortProxyTask', taskId: task.taskId }).catch(() => {});
+        await sendToOffscreen({ action: MSG.abortProxyTask, taskId: task.taskId }).catch(() => {});
         throw error;
     }
 }
@@ -1098,7 +1044,7 @@ async function downloadViaOffscreen(segmentUrls, filename, task) {
     await getOrCreateOffscreenDocument();
 
     const res = await sendToOffscreen({
-        action: 'startStreamDownload',
+        action: MSG.startStreamDownload,
         taskId: task.taskId,
         segments: segmentUrls,
         filename
@@ -1174,7 +1120,7 @@ function waitForDownload(downloadId, timeoutMs = TASK_TIMEOUT_MS) {
 }
 
 function cleanupBlobUrls(blobUrls) {
-    chrome.runtime.sendMessage({ action: 'cleanupBlobUrls', blobUrls }).catch(() => {});
+    chrome.runtime.sendMessage({ action: MSG.cleanupBlobUrls, blobUrls }).catch(() => {});
 }
 
 function reportTaskError(task, message) {
@@ -1201,113 +1147,7 @@ function reportTaskError(task, message) {
     }
 }
 
-// 交给 WHATWG 解析器：协议相对（//host/x）、大写 scheme、../ 归一化都由它负责
-function resolveUrl(url, baseUrl) {
-    if (!url || typeof url !== 'string') return null;
-    try {
-        return new URL(url.trim(), baseUrl).href;
-    } catch {
-        return null;
-    }
-}
-
 // ========== M3U8 Parser ==========
-// 解析 #EXT-X-KEY 行；METHOD=NONE 返回 null，非 AES-128 / 非 identity KEYFORMAT 明确报错
-function parseKeyLine(line, baseUrl) {
-    const method = (line.match(/METHOD=([^,\s]+)/i) || [])[1] || '';
-    if (!method || /^NONE$/i.test(method)) return null;
-
-    const keyFormat = (line.match(/KEYFORMAT="?([^",\s]+)"?/i) || [])[1];
-    if (keyFormat && !/^identity$/i.test(keyFormat)) {
-        throw new Error('该视频使用 DRM（非 identity KEYFORMAT），暂不支持');
-    }
-    if (!/^AES-128$/i.test(method)) {
-        throw new Error(`暂不支持该加密方式（${method}）`);
-    }
-
-    const uriMatch = line.match(/URI="([^"]+)"/i) || line.match(/URI=([^,\s]+)/i);
-    if (!uriMatch) throw new Error('加密清单缺少密钥地址');
-    const uri = resolveUrl(uriMatch[1], baseUrl);
-    if (!uri) throw new Error('密钥地址无法解析');
-
-    const ivMatch = line.match(/IV=0x([0-9a-f]+)/i);
-    return { uri, ivHex: ivMatch ? padIvHex(ivMatch[1]) : null };
-}
-
-function padIvHex(hex) {
-    return String(hex).toLowerCase().padStart(32, '0').slice(-32);
-}
-
-// 缺省 IV：媒体序列号作为 128 位大端整数
-function ivFromSequence(seq) {
-    const hex = BigInt(seq).toString(16);
-    return hex.padStart(32, '0').slice(-32);
-}
-
-function parseM3U8(content, baseUrl) {
-    const lines = content.split('\n');
-    const segments = [];
-
-    // BYTERANGE 仍未实现：宁可明确报错，也不产出打不开的文件
-    if (/#EXT-X-BYTERANGE:/i.test(content)) {
-        throw new Error('该清单使用 EXT-X-BYTERANGE 分段，暂不支持');
-    }
-
-    let mediaSequence = 0;
-    const seqMatch = content.match(/#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i);
-    if (seqMatch) mediaSequence = Number(seqMatch[1]) || 0;
-
-    let currentKey = null;   // { uri, ivHex } | null
-    let mediaIndex = 0;      // 只数媒体分片，init 段不占序列号
-
-    // 单趟扫描：EXT-X-MAP 按出现位置入队，多 init 时字节顺序才正确
-    for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-
-        if (line.startsWith('#EXT-X-KEY:')) {
-            currentKey = parseKeyLine(line, baseUrl);
-            continue;
-        }
-
-        if (line.startsWith('#EXT-X-MAP:')) {
-            const mapMatch = line.match(/URI=["']?([^"'\s,]+)["']?/i);
-            if (mapMatch) {
-                const initUrl = resolveUrl(mapMatch[1], baseUrl);
-                // init 段本身不加密
-                if (initUrl) segments.push({ url: initUrl, isInit: true, keyUri: null, ivHex: null });
-            }
-            continue;
-        }
-        if (line.startsWith('#')) continue;
-
-        // 分片行。master playlist 的变体行也长这样，调用方会先用 isMasterPlaylist 拦掉
-        const segUrl = resolveUrl(line, baseUrl);
-        if (segUrl) {
-            segments.push({
-                url: segUrl,
-                isInit: false,
-                keyUri: currentKey ? currentKey.uri : null,
-                ivHex: currentKey ? (currentKey.ivHex || ivFromSequence(mediaSequence + mediaIndex)) : null
-            });
-            mediaIndex++;
-        }
-    }
-
-    // 兜底：清单里没有 #EXTINF 时，接受看起来像分片的行
-    if (segments.length === 0) {
-        for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (line && !line.startsWith('#') && /\.(ts|m4s)(\?|$)/i.test(line)) {
-                const segUrl = resolveUrl(line, baseUrl);
-                if (segUrl) segments.push({ url: segUrl, isInit: false });
-            }
-        }
-    }
-
-    return segments;
-}
-
 // ========== Port Connection ==========
 chrome.runtime.onConnect.addListener((port) => {
     if (port.name === 'downloadProgress') {

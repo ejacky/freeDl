@@ -32,8 +32,6 @@ const MEDIA_PLAYLIST = [
 ].join('\n');
 
 function loadPopup(fetchImpl) {
-    const src = fs.readFileSync(path.join(ROOT, 'popup.js'), 'utf8');
-    const mediaKeySrc = fs.readFileSync(path.join(ROOT, 'media-key.js'), 'utf8');
     const sandbox = {
         document: { addEventListener: () => {} },
         chrome: {},
@@ -45,9 +43,13 @@ function loadPopup(fetchImpl) {
         fetch: fetchImpl || (async () => { throw new Error('fetch not configured'); })
     };
     vm.createContext(sandbox);
-    // popup.html 里 media-key.js 先于 popup.js 加载
-    vm.runInContext(mediaKeySrc, sandbox, { filename: 'media-key.js' });
-    vm.runInContext(src, sandbox, { filename: 'popup.js' });
+
+    // 严格按 popup.html 的脚本顺序加载（含 shared/*），与真实页面一致
+    const html = fs.readFileSync(path.join(ROOT, 'popup.html'), 'utf8');
+    for (const m of html.matchAll(/<script[^>]*src="([^"]+)"/g)) {
+        const rel = m[1];
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox, { filename: rel });
+    }
     return sandbox;
 }
 
@@ -71,7 +73,7 @@ test('分组键：真实页面 13 条链接收敛成 7 组', () => {
         'https://cdn.example.com/video/9876543210/index.m3u8',
         'https://cdn.example.com/hls/index.m3u8'
     ]);
-    const keys = new Set(urls.map((u) => popup.groupKeyFor(u)));
+    const keys = new Set(urls.map((u) => popup.FreeDlMedia.mediaKeyFor(u)));
     assert.equal(keys.size, 7);
     assert.ok(keys.has('https://video.twimg.com/amplify_video/2130630582094995456/'));
 });
@@ -79,10 +81,10 @@ test('分组键：真实页面 13 条链接收敛成 7 组', () => {
 test('文件名里的数字不会被误判成视频 ID', () => {
     const popup = loadPopup();
     // 上一版实测踩过的坑：.m3u8 里的数字让文件名看起来像 ID
-    assert.equal(popup.looksLikeIdSegment('e6_Jnn7cul9ogBlN.m3u8'), false);
-    assert.equal(popup.looksLikeIdSegment('1280x720'), false);
-    assert.equal(popup.looksLikeIdSegment('amplify_video'), false);
-    assert.equal(popup.looksLikeIdSegment('2130630582094995456'), true);
+    assert.equal(popup.FreeDlMedia.looksLikeIdSegment('e6_Jnn7cul9ogBlN.m3u8'), false);
+    assert.equal(popup.FreeDlMedia.looksLikeIdSegment('1280x720'), false);
+    assert.equal(popup.FreeDlMedia.looksLikeIdSegment('amplify_video'), false);
+    assert.equal(popup.FreeDlMedia.looksLikeIdSegment('2130630582094995456'), true);
 });
 
 test('音轨识别：mp4a 目录段算音轨，avc1 不算', () => {
@@ -149,12 +151,12 @@ test('validateM3u8：404 直接判定为非播放列表，403 仍保留为受限
 
 test('idToken 能跨路径关联同一个视频（播放列表与分片）', () => {
     const popup = loadPopup();
-    assert.equal(popup.idToken(X_URLS[0]), '2130630582094995456');
+    assert.equal(popup.FreeDlMedia.idToken(X_URLS[0]), '2130630582094995456');
     assert.equal(
-        popup.idToken('https://video.twimg.com/amplify_video/2130630582094995456/vid/avc1/640x360/seg-1.m4s'),
+        popup.FreeDlMedia.idToken('https://video.twimg.com/amplify_video/2130630582094995456/vid/avc1/640x360/seg-1.m4s'),
         '2130630582094995456'
     );
-    assert.equal(popup.idToken('https://cdn.example.com/hls/index.m3u8'), null);
+    assert.equal(popup.FreeDlMedia.idToken('https://cdn.example.com/hls/index.m3u8'), null);
 });
 
 test('pickCurrentVideoUrl：活动时间优先，其次最近检测', () => {
@@ -246,11 +248,11 @@ test('historyKeyFor：同 ID 不同码率/不同 token 同键，无 ID 带 query
     const popup = loadPopup();
     const a = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
     const b = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/mp4a/32000/y.m3u8';
-    assert.equal(popup.historyKeyFor(a), popup.historyKeyFor(b));
-    assert.equal(popup.historyKeyFor(a), popup.historyKeyFor(`${a}?token=zzz`));
+    assert.equal(popup.FreeDlMedia.historyKeyFor(a), popup.FreeDlMedia.historyKeyFor(b));
+    assert.equal(popup.FreeDlMedia.historyKeyFor(a), popup.FreeDlMedia.historyKeyFor(`${a}?token=zzz`));
     // 无 ID 且带 query：宁可漏报，也不把两个不同视频判成一个
-    assert.equal(popup.historyKeyFor('https://cdn.example.com/play.m3u8?v=1'), null);
-    assert.equal(popup.historyKeyFor('https://cdn.example.com/hls/index.m3u8'), 'https://cdn.example.com/hls/index.m3u8');
+    assert.equal(popup.FreeDlMedia.historyKeyFor('https://cdn.example.com/play.m3u8?v=1'), null);
+    assert.equal(popup.FreeDlMedia.historyKeyFor('https://cdn.example.com/hls/index.m3u8'), 'https://cdn.example.com/hls/index.m3u8');
 });
 
 test('baseStatusFromHistory：无记录=可下载，中断与失败要区分', () => {

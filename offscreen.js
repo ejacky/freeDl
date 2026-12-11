@@ -48,7 +48,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             return true;
 
         default:
-            sendResponse({ success: false, error: 'Unknown action' });
+            // 不认识的 action 一律不回应：扩展里还有 Service Worker 在处理同一条消息，
+            // 这里抢答会把 SW 的响应覆盖掉（runtime.sendMessage 是广播，谁先回复谁生效）
             return false;
     }
 });

@@ -49,7 +49,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             applyQueueState(msg.queue);
             updateGlobalProgress(msg.queue);
         } else if (msg.type === 'progress') {
-            const item = allItems.find(i => i.url === msg.taskId);
+            const item = allItems.find(i => i.url === msg.url);
             if (item) {
                 item.percentage = msg.percentage || 0;
                 if (msg.percentage >= 100) item.status = 'completed';
@@ -59,23 +59,27 @@ document.addEventListener('DOMContentLoaded', async () => {
             updateGlobalBar(msg.percentage, msg.message);
         } else if (msg.type === 'error') {
             showStatus('下载失败: ' + msg.error, 'error');
-            if (msg.taskId) updateItemProgress(msg.taskId, 0, '', 'error');
+            if (msg.url) updateItemProgress(msg.url, 0, '', 'error');
         }
     }
 
     function applyQueueState(queue) {
+        // taskId 现在是「url#序号」的唯一值，UI 侧仍按 url 归并
         const map = {};
-        queue.forEach(t => { map[t.taskId] = t; });
+        queue.forEach(t => { map[t.url] = t; });
 
         // 记录此次更新前处于活跃/排队状态的项
         const prevInQueue = new Set(
-            allItems.filter(i => i.status === 'active' || i.status === 'queued').map(i => i.url)
+            allItems
+                .filter(i => i.status === 'active' || i.status === 'queued' || i.status === 'cancelling')
+                .map(i => i.url)
         );
 
         allItems.forEach(item => {
             const q = map[item.url];
             if (q) {
                 // 仍在队列中：同步状态
+                item.taskId = q.taskId;
                 item.status = q.status;
                 item.percentage = q.percentage || 0;
             } else if (prevInQueue.has(item.url)) {
@@ -203,7 +207,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (!text.includes('#EXTM3U')) return { valid: false };
 
             const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-            const hasSegments = lines.some(l => !l.startsWith('#') && l.includes('.ts'));
+            const hasSegments = lines.some(l => !l.startsWith('#') && /\.(ts|m4s)(\?|$)/i.test(l));
             const hasVariants = lines.some(l => l.includes('#EXT-X-STREAM-INF:') || (l.includes('.m3u8') && !l.startsWith('#')));
             if (!hasSegments && !hasVariants) return { valid: false };
 
@@ -328,7 +332,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // 按钮状态（活跃/排队中 → ⏹取消，其他 → ⬇下载）
         const dlBtn = el.querySelector('.btn-dl');
         if (dlBtn) {
-            if (item.status === 'active' || item.status === 'queued') {
+            if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
                 dlBtn.textContent = '⏹';
                 dlBtn.title = '取消';
             } else {
@@ -345,6 +349,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const pos = allItems.filter(i => i.status === 'queued' && i.url !== item.url).length + 1;
                 return `排队中 #${pos}`;
             }
+            case 'cancelling': return '取消中…';
             case 'completed': return '已完成 ✓';
             case 'error': return '下载失败';
             default: return '';
@@ -353,10 +358,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // ========== Actions ==========
     async function startDownload(item) {
-        // 取消正在下载或排队的任务
-        if (item.status === 'active' || item.status === 'queued') {
+        // 取消正在下载、排队或取消中的任务
+        if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
             try {
-                await chrome.runtime.sendMessage({ action: 'cancelDownload', taskId: item.url });
+                await chrome.runtime.sendMessage({ action: 'cancelDownload', taskId: item.taskId || item.url });
                 showStatus('已取消下载', 'info');
                 // 状态由 queueUpdate 自动复位，不做手动修改避免竞态
             } catch {}

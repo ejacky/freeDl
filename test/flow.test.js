@@ -1,0 +1,163 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { createHarness } = require('./harness');
+
+const MEDIA = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:4',
+    '#EXTINF:4.0,',
+    'seg0.ts',
+    '#EXTINF:4.0,',
+    'seg1.ts'
+].join('\n');
+
+const MASTER = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=800000',
+    'low/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2400000',
+    'high/index.m3u8'
+].join('\n');
+
+function playlistResponse(body) {
+    return { ok: true, status: 200, text: async () => body };
+}
+
+function makeTask(url, extra = {}) {
+    return {
+        taskId: `${url}#1`,
+        url,
+        tabId: 7,
+        videoName: 'video',
+        status: 'active',
+        percentage: 0,
+        cancelled: false,
+        ...extra
+    };
+}
+
+test('直连路径：下载完成并保存一次文件', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/index.m3u8'));
+
+    assert.deepEqual(h.offscreen.calls.slice(0, 1), ['startStreamDownload']);
+    assert.equal(h.downloads.calls.length, 1);
+    assert.equal(h.downloads.calls[0].filename, 'video.mp4');
+    assert.equal(h.downloads.calls[0].url, 'blob:fake');
+    assert.deepEqual(h.bg.getQueue(), []);
+});
+
+test('master playlist：取变体后再解析分片', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = (url) => playlistResponse(url.includes('master') ? MASTER : MEDIA);
+
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/hls/master.m3u8'));
+
+    const start = h.offscreen.messages.find((m) => m.action === 'startStreamDownload');
+    assert.ok(start, '应当启动 offscreen 下载');
+    assert.deepEqual(start.segments, [
+        'https://cdn.example.com/hls/high/seg0.ts',
+        'https://cdn.example.com/hls/high/seg1.ts'
+    ]);
+    assert.equal(h.downloads.calls.length, 1);
+});
+
+test('分片失败：报错、不产生文件、不显示成功', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'fail';
+
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/index.m3u8'));
+
+    assert.equal(h.downloads.calls.length, 0, '失败时不应触发浏览器下载');
+    assert.ok(h.storageData.lastError, '应记录最后一次错误');
+    assert.match(h.storageData.lastError.error, /分片/);
+    assert.deepEqual(h.bg.getQueue(), []);
+});
+
+test('代理路径：分片走 content script（base64），在 offscreen 组装', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => {
+        throw new Error('blocked by hotlink protection');
+    };
+    h.chrome.tabs.handlers.fetchM3U8 = () => ({ success: true, text: MEDIA });
+    h.chrome.tabs.handlers.fetchSegment = (msg) => ({
+        success: true,
+        base64: Buffer.from(`bytes-of-${msg.url}`).toString('base64')
+    });
+
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/index.m3u8'));
+
+    assert.ok(h.offscreen.calls.includes('beginProxyTask'));
+    assert.ok(h.offscreen.calls.includes('appendProxyChunks'));
+    assert.ok(h.offscreen.calls.includes('finishProxyTask'));
+    assert.equal(h.downloads.calls.length, 1);
+    assert.equal(h.downloads.calls[0].url, 'blob:proxy');
+
+    const appended = h.offscreen.messages
+        .filter((m) => m.action === 'appendProxyChunks')
+        .flatMap((m) => m.chunks);
+    assert.equal(appended.length, 2);
+    assert.equal(Buffer.from(appended[0], 'base64').toString(), 'bytes-of-https://cdn.example.com/v/seg0.ts');
+});
+
+test('取消：被取消的任务不会保存，队列里的下一个自动开始', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'hang';
+
+    const t1 = makeTask('https://cdn.example.com/v/a.m3u8');
+    const t2 = makeTask('https://cdn.example.com/v/b.m3u8', { status: 'queued' });
+    h.bg.setQueue([t1, t2]);
+
+    const running = h.bg.startActualDownload(t1);
+    await h.settle(5);
+
+    await h.bg.cancelDownload(t1.taskId);
+    await running;
+    await h.settle(10);
+
+    const queue = h.bg.getQueue();
+    assert.equal(queue.length, 1, '被取消的任务应移出队列');
+    assert.equal(queue[0].taskId, t2.taskId);
+    assert.equal(queue[0].status, 'active', '下一个任务应自动开始');
+    assert.equal(h.downloads.calls.length, 0, '取消的任务不应产生文件');
+
+    if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
+});
+
+test('同一 URL 不允许重复入队', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'hang';
+
+    await h.bg.downloadM3U8Video('https://cdn.example.com/v/index.m3u8', 'a', 7);
+
+    h.emitMessage({ action: 'downloadM3U8', m3u8Url: 'https://cdn.example.com/v/index.m3u8', videoName: 'b', tabId: 7 });
+    const queue = h.bg.getQueue();
+    assert.equal(queue.length, 1);
+
+    if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
+});
+
+test('Service Worker 与 content script 不再搬运数字数组', () => {
+    const bg = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
+    const content = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 'utf8');
+
+    assert.ok(!bg.includes('createObjectURL'), 'SW 里不能出现 createObjectURL');
+    assert.ok(!content.includes('Array.from(new Uint8Array'), 'content script 不应再用数字数组传二进制');
+    assert.ok(!bg.includes('Array.from(new Uint8Array'), 'SW 不应再用数字数组解析二进制');
+});

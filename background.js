@@ -180,58 +180,64 @@ async function getAllDetectedUrls() {
 
 // ========== Download State ==========
 let progressPort = null;
-let downloadQueue = []; // [{ taskId, url, tabId, videoName, status: 'active'|'queued', percentage: 0 }]
+let downloadQueue = []; // [{ taskId, url, tabId, videoName, status, percentage, cancelled }]
+
+const QUEUE_STORAGE_KEY = 'downloadQueue';
+const TASK_TIMEOUT_MS = 30 * 60 * 1000;
+const SEGMENT_TIMEOUT_MS = 30000;
+const PROXY_BATCH_SIZE = 3;
+
+let taskSeq = 0;
+
+function nextTaskId(url) {
+    taskSeq += 1;
+    return `${url}#${taskSeq}`;
+}
+
+function findTaskByUrl(url) {
+    return downloadQueue.find(t =>
+        t.url === url && (t.status === 'active' || t.status === 'queued' || t.status === 'cancelling')
+    );
+}
+
+function queueSnapshot() {
+    return downloadQueue.map(t => ({
+        taskId: t.taskId,
+        url: t.url,
+        tabId: t.tabId,
+        videoName: t.videoName,
+        status: t.status,
+        percentage: t.percentage
+    }));
+}
+
+function persistQueue() {
+    chrome.storage.session.set({ [QUEUE_STORAGE_KEY]: queueSnapshot() }).catch(() => {});
+}
+
+// SW 被回收后，队列里的任务都是孤儿：不假装还能续传，明确告知
+async function restoreQueue() {
+    try {
+        const data = await chrome.storage.session.get(QUEUE_STORAGE_KEY);
+        const saved = Array.isArray(data[QUEUE_STORAGE_KEY]) ? data[QUEUE_STORAGE_KEY] : [];
+        const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling');
+        if (orphan) {
+            reportTaskError(orphan, '浏览器回收了后台进程，下载已中断，请重新下载');
+            try {
+                await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
+            } catch {}
+        }
+    } catch (e) {
+        warn('restoreQueue failed:', e);
+    } finally {
+        downloadQueue = [];
+        persistQueue();
+    }
+}
 
 // ========== Message Handlers ==========
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    const tabId = sender.tab?.id;
-
     switch (message.action) {
-        case 'highlightIcon':
-            if (tabId && message.count > 0) {
-                chrome.action.setIcon({
-                    tabId,
-                    path: { 16: 'icons/icon-16-up.png' }
-                });
-            }
-            sendResponse({ success: true });
-            return true;
-
-        case 'getDetectedUrls':
-            if (!tabId) {
-                sendResponse({ success: true, urls: [] });
-                return true;
-            }
-            if (detectedUrls.has(tabId)) {
-                sendResponse({ success: true, urls: Array.from(detectedUrls.get(tabId)) });
-                return true;
-            }
-            // Fallback: restore from session storage
-            chrome.storage.session.get(URL_STORAGE_KEY).then(data => {
-                const all = data[URL_STORAGE_KEY] || {};
-                const urls = all[tabId] || [];
-                if (urls.length > 0) detectedUrls.set(tabId, new Set(urls));
-                sendResponse({ success: true, urls });
-            }).catch(() => sendResponse({ success: true, urls: [] }));
-            return true;
-
-        case 'clearDetectedUrls': {
-            const targetTab = message.tabId || tabId;
-            if (targetTab) {
-                detectedUrls.delete(targetTab);
-                pageUrls.delete(targetTab);
-                chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
-                    const urlAll = data[URL_STORAGE_KEY] || {};
-                    const pageAll = data[PAGE_STORAGE_KEY] || {};
-                    delete urlAll[targetTab];
-                    delete pageAll[targetTab];
-                    return chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
-                }).catch(() => {});
-            }
-            sendResponse({ success: true });
-            return true;
-        }
-
         case 'getAllDetectedUrls':
             getAllDetectedUrls().then(result => sendResponse(result)).catch(() => sendResponse({ success: true, tabs: [] }));
             return true;
@@ -250,16 +256,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
         }
 
-        case 'downloadM3U8':
-            downloadM3U8Video(message.m3u8Url, message.videoName, message.tabId)
-                .then(() => sendResponse({ success: true }))
+        case 'downloadM3U8': {
+            const url = message.m3u8Url;
+            if (!url) {
+                sendResponse({ success: false, error: '缺少播放列表地址' });
+                return true;
+            }
+            if (findTaskByUrl(url)) {
+                sendResponse({ success: false, error: '该视频已在下载队列中' });
+                return true;
+            }
+            downloadM3U8Video(url, message.videoName, message.tabId)
+                .then(result => sendResponse(result))
                 .catch(err => sendResponse({ success: false, error: err.message }));
             return true;
+        }
 
         case 'checkDownloadStatus':
             sendResponse({
                 isDownloading: downloadQueue.length > 0,
-                queue: downloadQueue.map(t => ({ taskId: t.taskId, url: t.url, status: t.status, percentage: t.percentage }))
+                queue: queueSnapshot()
             });
             return true;
 
@@ -270,6 +286,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
     }
 });
+
+// offscreen 的进度通道（与上面的动作通道分开，互不干扰）
+chrome.runtime.onMessage.addListener((message, sender) => {
+    if (message.action !== 'streamDownloadProgress') return false;
+    if (sender.id !== chrome.runtime.id) return false;
+    handleOffscreenProgress(message.data);
+    return false;
+});
+
+function handleOffscreenProgress(data) {
+    if (!data || !data.type) return;
+    const task = data.taskId ? downloadQueue.find(t => t.taskId === data.taskId) : null;
+
+    if (data.type === 'progress') {
+        if (!task) return;
+        task.percentage = Math.max(task.percentage, data.percentage || 0);
+        persistQueue();
+        sendQueueUpdate();
+        if (progressPort) {
+            try {
+                progressPort.postMessage({
+                    type: 'progress',
+                    taskId: task.taskId,
+                    url: task.url,
+                    percentage: task.percentage,
+                    message: data.message
+                });
+            } catch {}
+        }
+    } else if (data.type === 'error') {
+        // offscreen 的兜底错误；任务本身的失败会通过消息响应返回，这里只记录
+        warn('offscreen reported error:', data.error);
+    }
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
     detectedUrls.delete(tabId);
@@ -292,30 +342,28 @@ function sendQueueUpdate() {
     try {
         progressPort.postMessage({
             type: 'queueUpdate',
-            queue: downloadQueue.map(t => ({
-                taskId: t.taskId, url: t.url, status: t.status, percentage: t.percentage
-            }))
+            queue: queueSnapshot()
         });
     } catch {}
 }
 
 async function downloadM3U8Video(m3u8Url, videoName, tabId) {
-    const taskId = m3u8Url;
-    const activeCount = downloadQueue.filter(t => t.status === 'active').length;
+    const task = {
+        taskId: nextTaskId(m3u8Url),
+        url: m3u8Url,
+        tabId,
+        videoName,
+        status: downloadQueue.some(t => t.status === 'active') ? 'queued' : 'active',
+        percentage: 0,
+        cancelled: false
+    };
 
-    if (activeCount === 0) {
-        // 无活跃任务，直接启动
-        const task = { taskId, url: m3u8Url, tabId, videoName, status: 'active', percentage: 0 };
-        downloadQueue.push(task);
-        sendQueueUpdate();
-        startActualDownload(task).catch(() => {});
-        return;
-    }
-
-    // 已有活跃任务，排队
-    const task = { taskId, url: m3u8Url, tabId, videoName, status: 'queued', percentage: 0 };
     downloadQueue.push(task);
+    persistQueue();
     sendQueueUpdate();
+
+    if (task.status === 'active') startActualDownload(task).catch(() => {});
+    return { success: true, taskId: task.taskId };
 }
 
 // ========== Playlist Fetch ==========
@@ -401,23 +449,22 @@ async function startActualDownload(task) {
         }
 
     } catch (error) {
-        if (error.name === 'AbortError' || error.message?.includes('cancelled')) {
+        if (task.cancelled || error.name === 'AbortError') {
             log('Download cancelled:', url);
         } else {
             warn('Download failed:', error);
-            if (progressPort) {
-                progressPort.postMessage({ type: 'error', taskId: task.taskId, error: error.message });
-            }
+            reportTaskError(task, error.message);
         }
     } finally {
-        // 移除已完成/失败/取消的任务
         downloadQueue = downloadQueue.filter(t => t.taskId !== task.taskId);
-        // 启动下一个排队任务
+        persistQueue();
+
         const next = downloadQueue.find(t => t.status === 'queued');
         if (next) {
             next.status = 'active';
             next.percentage = 0;
             sendQueueUpdate();
+            persistQueue();
             startActualDownload(next).catch(() => {});
         } else {
             sendQueueUpdate();
@@ -427,24 +474,32 @@ async function startActualDownload(task) {
 
 async function cancelDownload(taskId) {
     const task = downloadQueue.find(t => t.taskId === taskId);
-    if (!task) throw new Error('任务未找到');
+    if (!task) return; // 已经结束的任务不报错
+
+    task.cancelled = true;
 
     if (task.status === 'queued') {
         downloadQueue = downloadQueue.filter(t => t.taskId !== taskId);
+        persistQueue();
         sendQueueUpdate();
         return;
     }
 
-    // 活跃任务：从队列中移除（content script 代理会在循环中检测到并停止）
-    downloadQueue = downloadQueue.filter(t => t.taskId !== taskId);
+    // 活跃任务：保留在队列里（状态改为 cancelling），由 startActualDownload 的
+    // finally 统一推进下一个任务，避免这里删掉后没人推进队列
+    task.status = 'cancelling';
+    persistQueue();
     sendQueueUpdate();
 
-    // 尝试通知 offscreen 取消（兼容旧路径）
     try {
-        await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
+        await chrome.runtime.sendMessage({ action: 'cancelStreamDownload', taskId });
+    } catch {}
+    try {
+        await chrome.runtime.sendMessage({ action: 'abortProxyTask', taskId });
     } catch {}
 }
 
+// ========== Download Transports ==========
 function resolveMasterPlaylist(content, baseUrl) {
     const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
     const variants = [];
@@ -471,129 +526,181 @@ function resolveMasterPlaylist(content, baseUrl) {
     return variants[0].url;
 }
 
+async function sendToOffscreen(message, timeoutMs = 60000) {
+    let res;
+    try {
+        res = await withTimeout(chrome.runtime.sendMessage(message), timeoutMs, 'offscreen 通讯');
+    } catch (e) {
+        throw new Error(`offscreen ${e.message}`);
+    }
+    if (!res) throw new Error('offscreen 没有响应');
+    return res;
+}
+
+// 防盗链分片：页面上下文取字节（base64）→ offscreen 组装
 async function downloadViaContentScript(tabId, segments, filename, task) {
-    const BATCH_SIZE = 3;
-    const chunks = [];
-    let lastReportedPct = -1;
+    await getOrCreateOffscreenDocument();
+    await sendToOffscreen({ action: 'beginProxyTask', taskId: task.taskId });
 
-    for (let i = 0; i < segments.length; i += BATCH_SIZE) {
-        // 检查是否被取消
-        if (!downloadQueue.some(t => t.taskId === task.taskId)) {
-            throw new DOMException('Cancelled', 'AbortError');
-        }
+    let completed = 0;
 
-        const batch = segments.slice(i, i + BATCH_SIZE);
-        const promises = batch.map(seg =>
-            chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: seg.url })
-                .then(res => {
-                    if (!res.success) throw new Error(res.error);
-                    return new Uint8Array(res.buffer);
+    try {
+        for (let i = 0; i < segments.length; i += PROXY_BATCH_SIZE) {
+            if (task.cancelled) throw new DOMException('Cancelled', 'AbortError');
+
+            const batch = segments.slice(i, i + PROXY_BATCH_SIZE);
+            const results = await Promise.allSettled(batch.map(seg =>
+                withTimeout(
+                    chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: seg.url }),
+                    SEGMENT_TIMEOUT_MS,
+                    '分片请求'
+                ).then(res => {
+                    if (!res?.success) throw new Error(res?.error || '页面未响应');
+                    return res.base64;
                 })
-        );
-        const results = await Promise.allSettled(promises);
+            ));
 
-        for (const result of results) {
-            if (result.status !== 'fulfilled' || !result.value) continue;
-            chunks.push(result.value);
-        }
+            const chunks = [];
+            const failures = [];
+            results.forEach((r, idx) => {
+                if (r.status === 'fulfilled') chunks.push(r.value);
+                else failures.push({ seg: batch[idx], error: r.reason?.message || '未知错误' });
+            });
 
-        const pct = Math.round(Math.min(100, (i + batch.length) / segments.length * 100));
-        if (pct !== lastReportedPct) {
-            lastReportedPct = pct;
-            task.percentage = pct;
+            if (failures.length > 0) {
+                const first = failures[0];
+                const label = first.seg.isInit ? '初始化段' : '分片';
+                throw new Error(`${label}下载失败（本批 ${failures.length}/${batch.length}）：${first.error}`);
+            }
+
+            await sendToOffscreen({ action: 'appendProxyChunks', taskId: task.taskId, chunks });
+
+            completed += batch.length;
+            task.percentage = Math.min(99, Math.round(completed / segments.length * 100));
+            persistQueue();
             sendQueueUpdate();
             if (progressPort) {
-                progressPort.postMessage({
-                    type: 'progress',
-                    taskId: task.taskId,
-                    percentage: pct,
-                    message: `下载中... ${pct}%`
-                });
+                try {
+                    progressPort.postMessage({
+                        type: 'progress',
+                        taskId: task.taskId,
+                        url: task.url,
+                        percentage: task.percentage,
+                        message: `下载中... ${task.percentage}%`
+                    });
+                } catch {}
             }
         }
+
+        const res = await sendToOffscreen({ action: 'finishProxyTask', taskId: task.taskId }, 5 * 60 * 1000);
+        if (!res.success || !res.blobUrl) throw new Error(res.error || '组装文件失败');
+
+        await saveBlobUrl(res.blobUrl, filename, task);
+    } catch (error) {
+        await sendToOffscreen({ action: 'abortProxyTask', taskId: task.taskId }).catch(() => {});
+        throw error;
     }
-
-    const finalBlob = new Blob(chunks, { type: 'video/mp4' });
-    const blobUrl = URL.createObjectURL(finalBlob);
-
-    await chrome.downloads.download({
-        url: blobUrl,
-        filename,
-        saveAs: false,
-        conflictAction: 'uniquify'
-    });
-
-    URL.revokeObjectURL(blobUrl);
 }
 
 async function downloadViaOffscreen(segmentUrls, filename, task) {
     await getOrCreateOffscreenDocument();
 
-    const result = await new Promise((resolve, reject) => {
-        const listener = (message, sender) => {
-            if (message.action !== 'streamDownloadProgress' || sender.id !== chrome.runtime.id) {
-                return false;
-            }
+    const res = await sendToOffscreen({
+        action: 'startStreamDownload',
+        taskId: task.taskId,
+        segments: segmentUrls,
+        filename
+    }, TASK_TIMEOUT_MS);
 
-            const data = message.data;
-            if (data.type === 'downloadComplete') {
-                chrome.runtime.onMessage.removeListener(listener);
-                // 标记完成
-                task.percentage = 100;
-                sendQueueUpdate();
-                resolve(data);
-            } else if (data.type === 'progress') {
-                task.percentage = data.percentage || 0;
-                sendQueueUpdate();
-                if (progressPort) {
-                    progressPort.postMessage({
-                        type: 'progress',
-                        taskId: task.taskId,
-                        percentage: task.percentage,
-                        message: data.message
-                    });
-                }
-            } else if (data.type === 'error') {
-                chrome.runtime.onMessage.removeListener(listener);
-                reject(new Error(data.error));
-            }
-            return true;
-        };
+    if (!res.success) throw new Error(res.error || '下载失败');
+    const blobUrl = res.result?.finalBlobUrl;
+    if (!blobUrl) throw new Error('下载结果缺少文件句柄');
 
-        chrome.runtime.onMessage.addListener(listener);
+    await saveBlobUrl(blobUrl, filename, task);
+}
 
-        chrome.runtime.sendMessage({
-            action: 'startStreamDownload',
-            segments: segmentUrls,
-            filename
+async function saveBlobUrl(blobUrl, filename, task) {
+    let downloadId;
+    try {
+        downloadId = await chrome.downloads.download({
+            url: blobUrl,
+            filename,
+            saveAs: false,
+            conflictAction: 'uniquify'
         });
-
-        setTimeout(() => {
-            chrome.runtime.onMessage.removeListener(listener);
-            reject(new Error('下载超时'));
-        }, 30 * 60 * 1000);
-    });
-
-    if (result.finalBlobUrl) {
-        try {
-            await chrome.downloads.download({
-                url: result.finalBlobUrl,
-                filename,
-                saveAs: false,
-                conflictAction: 'uniquify'
-            });
-        } catch (e) {
-            warn('Chrome download failed:', e);
-            throw new Error('触发浏览器下载失败');
-        }
+    } catch (e) {
+        warn('chrome.downloads.download failed:', e);
+        throw new Error('无法保存文件：' + e.message);
     }
 
-    // Cleanup blob URLs
-    if (result.blobUrls?.length) {
-        chrome.runtime.sendMessage({
-            action: 'cleanupBlobUrls',
-            blobUrls: [result.finalBlobUrl, ...result.blobUrls]
+    await waitForDownload(downloadId);
+
+    task.percentage = 100;
+    persistQueue();
+    sendQueueUpdate();
+    chrome.action.setBadgeText({ text: '✓' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#10B981' }).catch(() => {});
+
+    // 文件真正落盘后才释放 Blob URL，避免下载被截断
+    cleanupBlobUrls([blobUrl]);
+}
+
+function waitForDownload(downloadId, timeoutMs = TASK_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+
+        const finish = (fn, arg) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            chrome.downloads.onChanged.removeListener(onChanged);
+            fn(arg);
+        };
+
+        const onChanged = (delta) => {
+            if (delta.id !== downloadId || !delta.state) return;
+            if (delta.state.current === 'complete') finish(resolve);
+            else if (delta.state.current === 'interrupted') finish(reject, new Error('浏览器下载被中断'));
+        };
+
+        const timer = setTimeout(() => finish(reject, new Error('保存文件超时')), timeoutMs);
+
+        chrome.downloads.onChanged.addListener(onChanged);
+
+        // 极端情况下监听器挂上之前就已完成
+        chrome.downloads.search({ id: downloadId }).then(items => {
+            const state = items && items[0] && items[0].state;
+            if (state === 'complete') finish(resolve);
+            else if (state === 'interrupted') finish(reject, new Error('浏览器下载被中断'));
         }).catch(() => {});
+    });
+}
+
+function cleanupBlobUrls(blobUrls) {
+    chrome.runtime.sendMessage({ action: 'cleanupBlobUrls', blobUrls }).catch(() => {});
+}
+
+function reportTaskError(task, message) {
+    chrome.storage.session.set({
+        lastError: {
+            url: task.url,
+            videoName: task.videoName,
+            error: message,
+            at: Date.now()
+        }
+    }).catch(() => {});
+    chrome.action.setBadgeText({ text: '!' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#EF4444' }).catch(() => {});
+
+    if (progressPort) {
+        try {
+            progressPort.postMessage({
+                type: 'error',
+                taskId: task.taskId,
+                url: task.url,
+                error: message
+            });
+        } catch {}
     }
 }
 
@@ -667,3 +774,5 @@ chrome.runtime.onConnect.addListener((port) => {
 chrome.runtime.onSuspend.addListener(() => {
     closeOffscreenDocument();
 });
+
+restoreQueue();

@@ -4,6 +4,6 @@
   "private": true,
   "description": "Chrome MV3 extension: detect and download m3u8 / HLS videos",
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test --test-isolation=none test/*.test.js"
   }
 }

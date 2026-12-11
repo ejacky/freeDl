@@ -1,0 +1,160 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.join(__dirname, '..');
+
+// 截图里那条推文页面上被捕获的真实链接（4 个视频，13 条 → 4 组）
+const X_URLS = [
+    'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/480x270/e6_Jnn7cul9ogBlN.m3u8',
+    'https://video.twimg.com/amplify_video/2130630582094995456/pl/mp4a/32000/lyfY03WnZwcojxHug.m3u8',
+    'https://video.twimg.com/amplify_video/2130630582094995456/pl/mp4a/64000/5AbLJ756KXJQGCr.m3u8',
+    'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/faFK3XvXN1jjGo5N.m3u8',
+    'https://video.twimg.com/amplify_video/2130870450213572609/pl/avc1/720x900/TNhMLhTaSTaA91.m3u8',
+    'https://video.twimg.com/amplify_video/2130870450213572609/pl/mp4a/128000/TxqLgEwl5VhF00.m3u8',
+    'https://video.twimg.com/ext_tw_video/21351254432847744/pu/pl/avc1/640x360/hHcIL7-l7_Lte5V.m3u8',
+    'https://video.twimg.com/ext_tw_video/21351254432847744/pu/pl/mp4a/64000/HTPpP8k97q6v8Cn.m3u8',
+    'https://video.twimg.com/amplify_video/2128124366475202560/pl/avc1/1280x720/MQliBiUM6UC1Whip.m3u8',
+    'https://video.twimg.com/amplify_video/2128124366475202560/pl/mp4a/128000/W-A9mQRsYiq3Q7XF.m3u8'
+];
+
+const MEDIA_PLAYLIST = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:4',
+    '#EXTINF:4.0,',
+    'seg0.ts',
+    '#EXTINF:4.0,',
+    'seg1.ts'
+].join('\n');
+
+function loadPopup(fetchImpl) {
+    const src = fs.readFileSync(path.join(ROOT, 'popup.js'), 'utf8');
+    const sandbox = {
+        document: { addEventListener: () => {} },
+        chrome: {},
+        console,
+        URL,
+        AbortSignal,
+        setTimeout,
+        clearTimeout,
+        fetch: fetchImpl || (async () => { throw new Error('fetch not configured'); })
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(src, sandbox, { filename: 'popup.js' });
+    return sandbox;
+}
+
+function mediaResponse(url) {
+    return { ok: true, status: 200, url, text: async () => MEDIA_PLAYLIST };
+}
+
+function toFlat(urls) {
+    return urls.map((url, index) => ({
+        url,
+        tabId: 7,
+        pageUrl: 'https://x.com',
+        order: index
+    }));
+}
+
+test('分组键：真实页面 13 条链接收敛成 7 组', () => {
+    const popup = loadPopup();
+    const urls = X_URLS.concat([
+        'https://cdn.example.com/video/1234567890/index.m3u8',
+        'https://cdn.example.com/video/9876543210/index.m3u8',
+        'https://cdn.example.com/hls/index.m3u8'
+    ]);
+    const keys = new Set(urls.map((u) => popup.groupKeyFor(u)));
+    assert.equal(keys.size, 7);
+    assert.ok(keys.has('https://video.twimg.com/amplify_video/2130630582094995456/'));
+});
+
+test('文件名里的数字不会被误判成视频 ID', () => {
+    const popup = loadPopup();
+    // 上一版实测踩过的坑：.m3u8 里的数字让文件名看起来像 ID
+    assert.equal(popup.looksLikeIdSegment('e6_Jnn7cul9ogBlN.m3u8'), false);
+    assert.equal(popup.looksLikeIdSegment('1280x720'), false);
+    assert.equal(popup.looksLikeIdSegment('amplify_video'), false);
+    assert.equal(popup.looksLikeIdSegment('2130630582094995456'), true);
+});
+
+test('音轨识别：mp4a 目录段算音轨，avc1 不算', () => {
+    const popup = loadPopup();
+    assert.equal(popup.isAudioPath(X_URLS[1]), true);
+    assert.equal(popup.isAudioPath(X_URLS[0]), false);
+});
+
+test('collectVideos：4 个视频不会因为码率和音轨变成多行', async () => {
+    const popup = loadPopup(async (url) => mediaResponse(url));
+    const items = await popup.collectVideos(toFlat(X_URLS));
+
+    assert.equal(items.length, 4, '4 个视频应当只有 4 行');
+
+    const main = items.find((i) => i.url.includes('2130630582094995456'));
+    assert.ok(main, '主视频应当在列表里');
+    assert.ok(main.url.includes('avc1/640x360'), '同组应选分辨率最高的视频流而不是音轨');
+    assert.equal(main.hasSeparateAudio, true, '音轨被吃掉要标记出来');
+});
+
+test('collectVideos：不同视频仍然分开，无 ID 的 URL 独立成行', async () => {
+    const popup = loadPopup(async (url) => mediaResponse(url));
+    const items = await popup.collectVideos(toFlat([
+        'https://cdn.example.com/video/1234567890/index.m3u8',
+        'https://cdn.example.com/video/9876543210/index.m3u8',
+        'https://cdn.example.com/hls/index.m3u8'
+    ]));
+    assert.equal(items.length, 3);
+});
+
+test('collectVideos：同路径不同 token 只留一条', async () => {
+    const popup = loadPopup(async (url) => mediaResponse(url));
+    const items = await popup.collectVideos(toFlat([
+        'https://cdn.example.com/hls/index.m3u8?token=a',
+        'https://cdn.example.com/hls/index.m3u8?token=b'
+    ]));
+    assert.equal(items.length, 1);
+});
+
+test('dropChildrenOfMasters：master 的变体与音轨不单独成行', () => {
+    const popup = loadPopup();
+    const entries = [
+        { url: 'https://cdn.example.com/hls/master.m3u8', isMaster: true, variantUrls: ['https://cdn2.example.com/v/720/index.m3u8'], audioUrls: ['https://cdn2.example.com/a/audio.m3u8'] },
+        { url: 'https://cdn2.example.com/v/720/index.m3u8', isMaster: false, variantUrls: [], audioUrls: [] },
+        { url: 'https://cdn2.example.com/a/audio.m3u8', isMaster: false, variantUrls: [], audioUrls: [] },
+        { url: 'https://cdn3.example.com/other/index.m3u8', isMaster: false, variantUrls: [], audioUrls: [] }
+    ];
+    const kept = popup.dropChildrenOfMasters(entries);
+    assert.deepEqual(kept.map((e) => e.url), [
+        'https://cdn.example.com/hls/master.m3u8',
+        'https://cdn3.example.com/other/index.m3u8'
+    ]);
+});
+
+test('validateM3u8：404 直接判定为非播放列表，403 仍保留为受限', async () => {
+    const notFound = loadPopup(async (url) => ({ ok: false, status: 404, url, text: async () => '' }));
+    assert.equal((await notFound.validateM3u8('https://cdn.example.com/x.m3u8')).definitive, true);
+
+    const forbidden = loadPopup(async (url) => ({ ok: false, status: 403, url, text: async () => '' }));
+    const info = await forbidden.validateM3u8('https://cdn.example.com/y.m3u8');
+    assert.equal(info.needsProxy, true);
+    assert.ok(!info.definitive);
+});
+
+test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
+    const master = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",URI="audio/track.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="a"',
+        '720/index.m3u8'
+    ].join('\n');
+    const popup = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => master }));
+    const info = await popup.validateM3u8('https://cdn.example.com/hls/master.m3u8');
+
+    assert.equal(info.isMaster, true);
+    assert.deepEqual(info.variantUrls, ['https://cdn.example.com/hls/720/index.m3u8']);
+    assert.deepEqual(info.audioUrls, ['https://cdn.example.com/hls/audio/track.m3u8']);
+});

@@ -131,27 +131,18 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return;
             }
 
-            // 收集所有 tab 的 URL 并验证
+            // 收集所有 tab 的 URL；order 保留检测顺序（越晚检测到越靠后）
             const flat = [];
+            let order = 0;
             for (const tab of res.tabs) {
                 for (const url of tab.urls) {
-                    flat.push({ url, tabId: tab.tabId, pageUrl: tab.pageUrl });
+                    flat.push({ url, tabId: tab.tabId, pageUrl: tab.pageUrl, order: order++ });
                 }
             }
 
-            const validated = await validateUrls(flat.map(f => f.url));
-            // 映射回 tab 信息
-            const result = [];
-            for (const v of validated) {
-                const src = flat.find(f => f.url === v.url);
-                result.push({
-                    ...v,
-                    tabId: src?.tabId || 0,
-                    pageUrl: src?.pageUrl || '',
-                    status: 'idle',
-                    percentage: 0
-                });
-            }
+            // 同一个视频的多码率清单 / 独立音轨在这里合并成一条
+            const videos = await collectVideos(flat);
+            const result = videos.map(v => ({ ...v, status: 'idle', percentage: 0 }));
 
             if (result.length === 0) {
                 const lastError = await takeLastError();
@@ -168,7 +159,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (lastError) {
                 showStatus(`上次下载失败：${lastError.error}`, 'error');
             } else {
-                showStatus(`找到 ${result.length} 条视频链接`, 'success');
+                showStatus(`找到 ${result.length} 个视频`, 'success');
             }
         } catch (e) {
             showStatus('检测视频失败: ' + e.message, 'error');
@@ -188,99 +179,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    // ========== URL Validation ==========
-    async function validateUrls(urls) {
-        const unique = [...new Set(urls)];
-        const results = [];
-        for (const url of unique) {
-            const info = await validateM3u8(url);
-            // 能读到内容但不是 HLS → 明确排除；读不到（CORS/403/超时）→ 保留并标记受限，
-            // 交给后台的直连/代理回退链判断，不在这里替它做决定
-            if (info.definitive) continue;
-            results.push({
-                url,
-                duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
-                isMaster: !!info.isMaster,
-                variantNames: info.variantNames || [],
-                needsProxy: !!info.needsProxy
-            });
-        }
-
-        // 合并主播放列表与其子流
-        const masters = results.filter(r => r.isMaster);
-        const streams = results.filter(r => !r.isMaster);
-        for (const master of masters) {
-            const matched = streams.some(s => {
-                const base = s.url.split('/').pop();
-                return master.variantNames.includes(base);
-            });
-            if (matched) {
-                const idx = results.indexOf(master);
-                if (idx >= 0) results.splice(idx, 1);
-            }
-        }
-
-        return results;
-    }
-
-    async function validateM3u8(url) {
-        let response;
-        try {
-            response = await fetch(url, {
-                method: 'GET',
-                credentials: 'include',
-                redirect: 'follow',
-                signal: AbortSignal.timeout(10000)
-            });
-        } catch (e) {
-            return { valid: false, needsProxy: true, reason: e.message };
-        }
-
-        if (!response.ok) {
-            return { valid: false, needsProxy: true, reason: `HTTP ${response.status}` };
-        }
-
-        let text;
-        try {
-            text = await response.text();
-        } catch (e) {
-            return { valid: false, needsProxy: true, reason: e.message };
-        }
-
-        if (!text.includes('#EXTM3U')) return { valid: false, definitive: true };
-
-        // 按内容判断，不看文件后缀：分片可能是 .ts / .m4s / .mp4 / .aac，也可能没有后缀
-        const lines = text.split('\n').map(l => l.trim());
-        const hasVariants = lines.some(l => l.startsWith('#EXT-X-STREAM-INF:'));
-        const hasSegments = lines.some(l => l.startsWith('#EXTINF:'));
-        if (!hasVariants && !hasSegments) return { valid: false, definitive: true };
-
-        const isMaster = hasVariants && !hasSegments;
-        const variantNames = isMaster
-            ? lines.filter(l => !l.startsWith('#') && l.includes('.m3u8')).map(l => l.split('/').pop())
-            : [];
-
-        return { valid: true, duration: parseDuration(lines), isMaster, variantNames };
-    }
-
-    function parseDuration(lines) {
-        let total = 0;
-        for (const line of lines) {
-            if (line.startsWith('#EXTINF:')) {
-                const m = line.match(/#EXTINF:([\d.]+)/);
-                if (m) total += parseFloat(m[1]) || 0;
-            }
-        }
-        return total > 0 ? formatDuration(total) : null;
-    }
-
-    function formatDuration(sec) {
-        const h = Math.floor(sec / 3600);
-        const m = Math.floor((sec % 3600) / 60);
-        const s = Math.floor(sec % 60);
-        if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-        return `${m}:${s.toString().padStart(2, '0')}`;
-    }
+    // 校验、分组与合并逻辑在文件底部（顶层函数，便于单元测试）
 
     // ========== UI Rendering ==========
     function showAllVideos(items) {
@@ -335,8 +234,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     <div class="url-text">${truncateUrl(item.url, 50)}</div>
                     <div class="item-meta">
                         ${item.duration !== '未知' ? `<span class="video-duration">时长: ${item.duration}</span>` : ''}
+                        ${resolutionLabel(item.url) ? `<span class="video-duration">${resolutionLabel(item.url)}</span>` : ''}
                         <span class="item-status ${item.status}"></span>
                         ${item.needsProxy ? '<span class="proxy-tag" title="扩展直连被拒，下载时会改走页面上下文">受限</span>' : ''}
+                        ${item.hasSeparateAudio ? '<span class="audio-tag" title="该源把音轨单独提供，下载结果为无声视频">音轨分离</span>' : ''}
                     </div>
                 </div>
                 <div class="item-actions">
@@ -515,4 +416,298 @@ function sanitizeFileName(name) {
         .replace(/[.\s]+$/, '')
         .slice(0, 120)
         .trim();
+}
+
+// ========== 播放列表校验与视频归并 ==========
+// 下面这些函数放在顶层（不在 DOMContentLoaded 回调里），方便用 node --test 直接测。
+
+const RESOLUTION_RE = /(\d{2,4})x(\d{2,4})/;
+const RESOLUTION_SEGMENT_RE = /^\d{2,4}x\d{2,4}$/i;
+const AUDIO_SEGMENT_RE = /^(mp4a|audio|aac|opus|mp3|heaac)$/i;
+const ID_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+
+const MAX_VALIDATE_PER_GROUP = 3;
+const VALIDATE_CONCURRENCY = 6;
+
+function formatDuration(sec) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function parseDuration(lines) {
+    let total = 0;
+    for (const line of lines) {
+        if (!line.startsWith('#EXTINF:')) continue;
+        const m = line.match(/#EXTINF:([\d.]+)/);
+        if (m) total += parseFloat(m[1]) || 0;
+    }
+    return total > 0 ? formatDuration(total) : null;
+}
+
+function normalizeVideoUrl(url) {
+    try {
+        const u = new URL(url);
+        return `${u.origin}${u.pathname}`;
+    } catch {
+        return url;
+    }
+}
+
+function resolveAgainst(ref, base) {
+    try {
+        return new URL(ref, base).href;
+    } catch {
+        return null;
+    }
+}
+
+// 路径里带 mp4a / audio / aac 这类目录段 → 音轨清单
+function isAudioPath(url) {
+    try {
+        const segs = new URL(url).pathname.split('/').filter(Boolean);
+        return segs.slice(0, -1).some(s => AUDIO_SEGMENT_RE.test(s));
+    } catch {
+        return false;
+    }
+}
+
+function resolutionOf(url) {
+    try {
+        const m = new URL(url).pathname.match(RESOLUTION_RE);
+        return m ? Number(m[1]) * Number(m[2]) : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function resolutionLabel(url) {
+    try {
+        const m = new URL(url).pathname.match(RESOLUTION_RE);
+        return m ? `${m[1]}×${m[2]}` : '';
+    } catch {
+        return '';
+    }
+}
+
+// 路径里像视频 ID 的段：够长、只含 url-safe 字符、数字够多、且不是 1280x720 这种分辨率
+function looksLikeIdSegment(seg) {
+    if (seg.length < 8) return false;
+    if (!ID_SEGMENT_RE.test(seg)) return false;
+    if (RESOLUTION_SEGMENT_RE.test(seg)) return false;
+    return (seg.match(/\d/g) || []).length >= 4;
+}
+
+// 同一视频的各个 rendition 共享路径里的视频 ID；没有 ID 时退化为整条 URL（不分组）
+function groupKeyFor(url) {
+    let u;
+    try {
+        u = new URL(url);
+    } catch {
+        return url;
+    }
+    const segs = u.pathname.split('/').filter(Boolean);
+    let idx = -1;
+    // 末段是文件名，不参与 ID 判断（.m3u8 里的数字会让文件名被误判成 ID）
+    for (let i = 0; i < segs.length - 1; i++) {
+        if (looksLikeIdSegment(segs[i])) idx = i;
+    }
+    if (idx < 0) return u.origin + u.pathname;
+    return `${u.origin}/${segs.slice(0, idx + 1).join('/')}/`;
+}
+
+// 组内优先：视频流优先于音轨，其次分辨率高的优先
+function sortCandidates(members) {
+    return members.slice().sort((a, b) => {
+        const audio = (isAudioPath(a.url) ? 1 : 0) - (isAudioPath(b.url) ? 1 : 0);
+        if (audio !== 0) return audio;
+        const res = resolutionOf(b.url) - resolutionOf(a.url);
+        if (res !== 0) return res;
+        return (a.order || 0) - (b.order || 0);
+    });
+}
+
+function collectVariantUrls(lines, base) {
+    const urls = [];
+    for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
+        for (let j = i + 1; j < lines.length; j++) {
+            const line = lines[j];
+            if (!line || line.startsWith('#')) continue;
+            const abs = resolveAgainst(line, base);
+            if (abs) urls.push(abs);
+            break;
+        }
+    }
+    return urls;
+}
+
+function collectAudioUrls(lines, base) {
+    const urls = [];
+    for (const line of lines) {
+        if (!line.startsWith('#EXT-X-MEDIA:') || !/TYPE=AUDIO/i.test(line)) continue;
+        const m = line.match(/URI="([^"]+)"/) || line.match(/URI=([^,\s]+)/);
+        if (!m) continue;
+        const abs = resolveAgainst(m[1], base);
+        if (abs) urls.push(abs);
+    }
+    return urls;
+}
+
+// 内容侧判断音轨清单：init 段或首个分片是 .aac/.m4a/.mp3
+function detectAudioOnly(lines, base) {
+    for (const line of lines) {
+        if (!line.startsWith('#EXT-X-MAP:')) continue;
+        const m = line.match(/URI="?([^"\s,]+)"?/);
+        if (m && /\.(aac|m4a|mp3)(\?|$)/i.test(m[1])) return true;
+    }
+    for (const line of lines) {
+        if (!line || line.startsWith('#')) continue;
+        return /\.(aac|m4a|mp3)(\?|$)/i.test(line);
+    }
+    return false;
+}
+
+async function validateM3u8(url) {
+    let response;
+    try {
+        response = await fetch(url, {
+            method: 'GET',
+            credentials: 'include',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(10000)
+        });
+    } catch (e) {
+        return { valid: false, needsProxy: true, reason: e.message };
+    }
+
+    // 404/410：资源不存在，不可能是被防盗链保护的播放列表
+    if (response.status === 404 || response.status === 410) {
+        return { valid: false, definitive: true };
+    }
+    if (!response.ok) {
+        return { valid: false, needsProxy: true, reason: `HTTP ${response.status}` };
+    }
+
+    let text;
+    try {
+        text = await response.text();
+    } catch (e) {
+        return { valid: false, needsProxy: true, reason: e.message };
+    }
+
+    if (!text.includes('#EXTM3U')) return { valid: false, definitive: true };
+
+    // 以重定向后的最终地址为基准解析相对路径
+    const base = response.url || url;
+    const lines = text.split('\n').map(l => l.trim());
+    const hasVariants = lines.some(l => l.startsWith('#EXT-X-STREAM-INF:'));
+    const hasSegments = lines.some(l => l.startsWith('#EXTINF:'));
+    if (!hasVariants && !hasSegments) return { valid: false, definitive: true };
+
+    const isMaster = hasVariants && !hasSegments;
+    return {
+        valid: true,
+        duration: parseDuration(lines),
+        isMaster,
+        variantUrls: isMaster ? collectVariantUrls(lines, base) : [],
+        audioUrls: isMaster ? collectAudioUrls(lines, base) : [],
+        audioOnly: !isMaster && detectAudioOnly(lines, base)
+    };
+}
+
+// master 的子流（变体 / 音轨）不应单独成行
+function dropChildrenOfMasters(entries) {
+    const childKeys = new Set();
+    for (const entry of entries) {
+        if (!entry.isMaster) continue;
+        for (const child of [...(entry.variantUrls || []), ...(entry.audioUrls || [])]) {
+            if (child) childKeys.add(normalizeVideoUrl(child));
+        }
+    }
+    if (childKeys.size === 0) return entries;
+    return entries.filter(entry => !childKeys.has(normalizeVideoUrl(entry.url)));
+}
+
+function entryWeight(entry) {
+    return (entry.needsProxy ? 0 : 4) + (entry.isMaster ? 2 : 0) + (resolutionOf(entry.url) > 0 ? 1 : 0);
+}
+
+// 同一路径不同 ?token= 只留一条
+function dedupeByNormalizedUrl(entries) {
+    const byKey = new Map();
+    for (const entry of entries) {
+        const key = normalizeVideoUrl(entry.url);
+        const prev = byKey.get(key);
+        if (!prev || entryWeight(entry) > entryWeight(prev)) byKey.set(key, entry);
+    }
+    return [...byKey.values()];
+}
+
+async function mapLimit(items, limit, worker) {
+    const queue = items.slice();
+    const runners = [];
+    const count = Math.min(limit, queue.length);
+    for (let i = 0; i < count; i++) {
+        runners.push((async () => {
+            while (queue.length) {
+                const item = queue.shift();
+                await worker(item);
+            }
+        })());
+    }
+    await Promise.all(runners);
+}
+
+// 入口：一组 URL → 一行一个视频
+async function collectVideos(flat) {
+    const groups = new Map();
+    for (const entry of flat) {
+        const key = groupKeyFor(entry.url);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(entry);
+    }
+
+    const picked = [];
+
+    await mapLimit([...groups.values()], VALIDATE_CONCURRENCY, async (members) => {
+        const candidates = sortCandidates(members);
+        let chosen = null;
+
+        // 每组只验证前几个候选，避免几十条链接各发一次请求
+        for (const cand of candidates.slice(0, MAX_VALIDATE_PER_GROUP)) {
+            const info = await validateM3u8(cand.url);
+            if (info.definitive) continue;
+            chosen = {
+                url: cand.url,
+                tabId: cand.tabId || 0,
+                pageUrl: cand.pageUrl || '',
+                order: cand.order || 0,
+                duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
+                isMaster: !!info.isMaster,
+                needsProxy: !!info.needsProxy,
+                variantUrls: info.variantUrls || [],
+                audioUrls: info.audioUrls || [],
+                audioOnly: !!info.audioOnly || isAudioPath(cand.url)
+            };
+            break;
+        }
+
+        if (!chosen) return;
+
+        // 音轨被合并掉了：下载出来会是无声视频，UI 需要提示
+        chosen.hasSeparateAudio = !chosen.audioOnly && (
+            (chosen.audioUrls || []).length > 0 ||
+            members.some(m => m.url !== chosen.url && isAudioPath(m.url))
+        );
+
+        picked.push(chosen);
+    });
+
+    const merged = dedupeByNormalizedUrl(dropChildrenOfMasters(picked));
+    // 最近检测到的视频排在最前
+    merged.sort((a, b) => (b.order || 0) - (a.order || 0));
+    return merged;
 }

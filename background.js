@@ -47,21 +47,28 @@ const URL_STORAGE_KEY = 'detectedUrls';
 const PAGE_STORAGE_KEY = 'pageUrls';
 
 function persistUrls(tabId) {
-    if (!detectedUrls.has(tabId)) return;
-    const urls = Array.from(detectedUrls.get(tabId));
-    chrome.storage.session.get(URL_STORAGE_KEY).then(data => {
-        const all = data[URL_STORAGE_KEY] || {};
-        all[tabId] = urls;
-        return chrome.storage.session.set({ [URL_STORAGE_KEY]: all });
+    chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
+        const urlAll = data[URL_STORAGE_KEY] || {};
+        const pageAll = data[PAGE_STORAGE_KEY] || {};
+
+        // 内存里没有就写「删除」，否则 SW 重启后已清理的链接会复活
+        if (detectedUrls.has(tabId)) urlAll[tabId] = Array.from(detectedUrls.get(tabId));
+        else delete urlAll[tabId];
+
+        if (pageUrls.has(tabId)) pageAll[tabId] = pageUrls.get(tabId);
+        else delete pageAll[tabId];
+
+        return chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
     }).catch(() => {});
-    // 同步持久化 pageUrl
-    if (pageUrls.has(tabId)) {
-        chrome.storage.session.get(PAGE_STORAGE_KEY).then(data => {
-            const all = data[PAGE_STORAGE_KEY] || {};
-            all[tabId] = pageUrls.get(tabId);
-            return chrome.storage.session.set({ [PAGE_STORAGE_KEY]: all });
-        }).catch(() => {});
-    }
+}
+
+// 清掉某个标签页的检测结果（导航离开 / 关标签页）
+function clearTabUrls(tabId) {
+    if (!tabId || tabId <= 0) return;
+    detectedUrls.delete(tabId);
+    pageUrls.delete(tabId);
+    persistUrls(tabId);
+    chrome.action.setIcon({ tabId, path: { 16: 'icons/icon-16.png' } }).catch(() => {});
 }
 
 function addUrl(tabId, url, pageUrl = '') {
@@ -113,6 +120,10 @@ function isM3u8Url(url) {
 function setupWebRequestListener() {
     chrome.webRequest.onBeforeRequest.addListener(
         (details) => {
+            // 整页导航：上一页的检测结果作废（SPA 的 pushState 不触发 main_frame，不会误清）
+            if (details.type === 'main_frame' && details.tabId > 0) {
+                clearTabUrls(details.tabId);
+            }
             if (isM3u8Url(details.url) && details.tabId > 0) {
                 addUrl(details.tabId, details.url, details.initiator || '');
             }
@@ -322,18 +333,7 @@ function handleOffscreenProgress(data) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-    detectedUrls.delete(tabId);
-    pageUrls.delete(tabId);
-    chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
-        const urlAll = data[URL_STORAGE_KEY] || {};
-        const pageAll = data[PAGE_STORAGE_KEY] || {};
-        let changed = false;
-        if (urlAll[tabId]) { delete urlAll[tabId]; changed = true; }
-        if (pageAll[tabId]) { delete pageAll[tabId]; changed = true; }
-        if (changed) {
-            chrome.storage.session.set({ [URL_STORAGE_KEY]: urlAll, [PAGE_STORAGE_KEY]: pageAll });
-        }
-    }).catch(() => {});
+    clearTabUrls(tabId);
 });
 
 // ========== Download Core ==========

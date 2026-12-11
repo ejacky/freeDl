@@ -153,6 +153,31 @@ test('同一 URL 不允许重复入队', async () => {
     if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
 });
 
+test('整页导航会清掉该标签页之前的检测结果，SPA 请求不会', async () => {
+    const h = createHarness();
+    await h.ready;
+
+    const onRequest = h.chrome.webRequest.onBeforeRequest;
+
+    onRequest._emit(
+        { type: 'xmlhttprequest', tabId: 5, url: 'https://cdn.example.com/v/index.m3u8', initiator: 'https://site.com' },
+        {}
+    );
+    assert.deepEqual(Object.keys(h.bg.getDetected()), ['5']);
+
+    // 同页面的后续请求（SPA / 轮询）不清
+    onRequest._emit(
+        { type: 'xmlhttprequest', tabId: 5, url: 'https://cdn.example.com/v/other.m3u8', initiator: 'https://site.com' },
+        {}
+    );
+    assert.equal(Object.keys(h.bg.getDetected()).length, 1);
+
+    // 整页导航：上一页的结果作废
+    onRequest._emit({ type: 'main_frame', tabId: 5, url: 'https://site.com/next' }, {});
+    await h.settle(3);
+    assert.deepEqual(h.bg.getDetected(), {});
+});
+
 test('Service Worker 与 content script 不再搬运数字数组', () => {
     const bg = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
     const content = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 'utf8');

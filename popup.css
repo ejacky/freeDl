@@ -513,3 +513,15 @@ body {
     line-height: 14px;
     white-space: nowrap;
 }
+
+/* ===== Separate-audio Tag ===== */
+.audio-tag {
+    font-size: 10px;
+    font-weight: 500;
+    color: #6D28D9;
+    background: #EDE9FE;
+    border-radius: 3px;
+    padding: 0 4px;
+    line-height: 14px;
+    white-space: nowrap;
+}

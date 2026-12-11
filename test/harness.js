@@ -197,7 +197,8 @@ function createHarness() {
     resolveMasterPlaylist,
     fetchPlaylistText,
     getQueue: () => downloadQueue.slice(),
-    setQueue: (q) => { downloadQueue = q; }
+    setQueue: (q) => { downloadQueue = q; },
+    getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v]]))
 };`;
 
     vm.createContext(sandbox);

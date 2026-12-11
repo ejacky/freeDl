@@ -8,6 +8,11 @@ const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
     const REQUEST_TIMEOUT_MS = 30000;
     const EXTM3U_RE = /^\s*#EXTM3U/;
+    const MAX_THUMBS = 4;
+    const THUMB_WIDTH = 160;
+    const THUMB_QUALITY = 0.7;
+
+    let thumbCanvas = null;
 
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (message.action === 'fetchM3U8') {
@@ -22,7 +27,81 @@ const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
                 .catch(err => sendResponse({ success: false, error: err.message }));
             return true;
         }
+        if (message.action === 'getVideoThumbs') {
+            try {
+                sendResponse({ v: 1, success: true, thumbs: collectVideoThumbs() });
+            } catch (e) {
+                sendResponse({ v: 1, success: false, error: e.message, thumbs: [] });
+            }
+            return true;
+        }
     });
+
+    // 只读当前帧：不 seek、不改 currentTime / paused / src
+    function collectVideoThumbs() {
+        const videos = [...document.querySelectorAll('video')].slice(0, MAX_THUMBS);
+        const thumbs = [];
+
+        for (const video of videos) {
+            const duration = Number(video.duration);
+            if (!Number.isFinite(duration) || duration <= 0) continue;
+
+            const rect = video.getBoundingClientRect();
+            const base = {
+                duration,
+                w: video.videoWidth || 0,
+                h: video.videoHeight || 0,
+                paused: !!video.paused,
+                readyState: video.readyState || 0,
+                area: Math.max(0, rect.width * rect.height)
+            };
+
+            const frame = grabFrame(video);
+            if (frame) {
+                thumbs.push({ ...base, dataUrl: frame });
+                continue;
+            }
+
+            const poster = safePosterUrl(video.poster);
+            if (poster) thumbs.push({ ...base, posterUrl: poster });
+        }
+
+        return thumbs;
+    }
+
+    // 跨域 <video> 会污染 canvas，toDataURL 抛 SecurityError —— 逐个 video 兜住
+    function grabFrame(video) {
+        try {
+            if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+
+            const width = THUMB_WIDTH;
+            const height = Math.max(1, Math.round(width * video.videoHeight / video.videoWidth));
+
+            if (!thumbCanvas) thumbCanvas = document.createElement('canvas');
+            thumbCanvas.width = width;
+            thumbCanvas.height = height;
+
+            const ctx = thumbCanvas.getContext('2d');
+            if (!ctx) return null;
+
+            ctx.drawImage(video, 0, 0, width, height);
+            return thumbCanvas.toDataURL('image/jpeg', THUMB_QUALITY);
+        } catch {
+            return null;
+        }
+    }
+
+    // 弹窗是 chrome-extension:// 源：只接受能安全加载的封面图
+    function safePosterUrl(value) {
+        if (!value || typeof value !== 'string') return null;
+        if (/^data:image\//i.test(value)) return value;
+        try {
+            const url = new URL(value, document.baseURI);
+            return url.protocol === 'https:' ? url.href : null;
+        } catch {
+            return null;
+        }
+    }
 
     async function withTimeout(fn) {
         const controller = new AbortController();

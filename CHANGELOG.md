@@ -1,5 +1,31 @@
 # Changelog
 
+## [2026-12-11] — 列表显示视频缩略图
+
+### 实现
+- `content.js` 新增 `getVideoThumbs`：遍历最多 4 个 `<video>`，把**当前帧**画到 160px 宽的离屏 canvas
+  转成 JPEG dataURL（复用同一个 canvas、逐个 try/catch）；跨域污染 canvas 时退回 `video.poster`
+  （只接受 `https:` / `data:image/`）；全程不 seek、不改播放状态；返回体带 `v: 1`
+- 数值与展示解耦：`validateM3u8` 新增 `durationSec`，匹配一律用数值，不再解析 `0:14` 这种展示串
+- `popup.js` 新增纯函数 `planThumbs`（**宁占位不错配**）：
+  1. 当前视频优先绑定「未暂停 + 面积最大」且时长/分辨率对得上的 video；
+  2. 其余行要求**时长差 ≤1.5s 且分辨率一致**，按差值唯一分配，出现并列就放弃
+- 缩略图作为 item 状态在 `createItemDom` 里渲染（`showAllVideos` 每次重建 DOM，事后 patch 会丢图）；
+  采集在渲染之后异步进行，`Promise.allSettled` + 1.5s 超时，**失败不重试**，旧版本 content script 不回 `v:1` 直接当没有
+- CSS：缩略图 56×32 `flex-shrink:0`；`.item-meta` 加 `flex-wrap`（否则 420px 下会溢出到按钮上）；
+  占位用 CSS 渐变块（不用 emoji，避免跨平台字形不一致）
+- 无障碍：缩略图 `alt=""` + `aria-hidden` + 不可拖拽，不进 Tab 序
+- 标题 tooltip 从 URL 改成视频名称（列宽被压缩后仍能看到全名）
+
+### 不做
+从 m3u8 解帧（需内置 HLS 解码）、`all_frames`、shadow DOM、og:image 兜底、`storage.session` 缓存、hover 预览。
+
+### 测试
+新增 `durationSec` 透传、`planThumbs`（4 视频不串号、并列放弃、当前视频守卫、无效 thumb 过滤）、
+`isSafePosterUrl`。合计 55 个用例通过。
+
+---
+
 ## [2026-12-11] — 修复「第二次打开 popup 为空」+ 跨站保留捕获结果
 
 ### 现象

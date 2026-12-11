@@ -311,6 +311,110 @@ test('proxyTabIdFor：只有来源与 tab 当前页面一致才允许走代理',
     assert.equal(popup.proxyTabIdFor({ tabId: 9, sourceOrigin: 'https://a.com' }, tabInfo), 0);
 });
 
+test('validateM3u8：带出数值时长，展示仍用格式化字符串', async () => {
+    const popup = loadPopup(async (url) => ({
+        ok: true,
+        status: 200,
+        url,
+        text: async () => '#EXTM3U\n#EXTINF:4.0,\na.ts\n#EXTINF:4.0,\nb.ts'
+    }));
+    const info = await popup.validateM3u8('https://cdn.example.com/v/index.m3u8');
+    assert.equal(info.durationSec, 8);
+    assert.equal(info.duration, '0:08');
+});
+
+test('planThumbs：4 个视频各得一张图，且与分辨率一致', () => {
+    const popup = loadPopup();
+    const items = [
+        { url: 'https://v.tw/img/avc1/480x270/a.m3u8', durationSec: 10 },
+        { url: 'https://v.tw/img/avc1/640x360/b.m3u8', durationSec: 12 },
+        { url: 'https://v.tw/img/avc1/720x900/c.m3u8', durationSec: 15 },
+        { url: 'https://v.tw/img/avc1/1280x720/d.m3u8', durationSec: 20 }
+    ];
+    const thumbs = [
+        { duration: 10, w: 480, h: 270, area: 100, paused: true, readyState: 4, dataUrl: 'd1' },
+        { duration: 12, w: 640, h: 360, area: 100, paused: true, readyState: 4, dataUrl: 'd2' },
+        { duration: 15, w: 720, h: 900, area: 100, paused: true, readyState: 4, dataUrl: 'd3' },
+        { duration: 20, w: 1280, h: 720, area: 100, paused: true, readyState: 4, dataUrl: 'd4' }
+    ];
+
+    const assigned = popup.planThumbs(items, thumbs, null);
+    assert.equal(assigned.size, 4);
+    assert.equal(assigned.get(items[0].url).src, 'd1');
+    assert.equal(assigned.get(items[1].url).src, 'd2');
+    assert.equal(assigned.get(items[2].url).src, 'd3');
+    assert.equal(assigned.get(items[3].url).src, 'd4');
+});
+
+test('planThumbs：分辨率信息不足或并列时宁可占位', () => {
+    const popup = loadPopup();
+
+    // 无分辨率信息（URL 里没有 WxH）→ 不走启发式
+    const noRes = popup.planThumbs(
+        [{ url: 'https://cdn.example.com/v/a.m3u8', durationSec: 10 }],
+        [{ duration: 10, w: 640, h: 360, area: 10, paused: true, readyState: 4, dataUrl: 'x' }],
+        null
+    );
+    assert.equal(noRes.size, 0);
+
+    // 同分辨率 + 同时长，两个条目只有一个 thumb → 并列，全部放弃
+    const tie = popup.planThumbs(
+        [
+            { url: 'https://v.tw/avc1/640x360/a.m3u8', durationSec: 10 },
+            { url: 'https://v.tw/avc1/640x360/b.m3u8', durationSec: 10 }
+        ],
+        [{ duration: 10, w: 640, h: 360, area: 10, paused: true, readyState: 4, dataUrl: 'x' }],
+        null
+    );
+    assert.equal(tie.size, 0);
+});
+
+test('planThumbs：当前视频优先，且时长对不上就不绑定', () => {
+    const popup = loadPopup();
+    const items = [{ url: 'https://v.tw/avc1/640x360/cur.m3u8', durationSec: 14 }];
+
+    // 面积最大的 video 时长 20s，与当前视频对不上 → 不绑定
+    const mismatch = popup.planThumbs(
+        items,
+        [{ duration: 20, w: 640, h: 360, area: 999, paused: false, readyState: 4, dataUrl: 'big' }],
+        items[0].url
+    );
+    assert.equal(mismatch.size, 0);
+
+    // 时长正确的那一个会被选中（即使面积小）
+    const ok = popup.planThumbs(
+        items,
+        [
+            { duration: 20, w: 640, h: 360, area: 999, paused: false, readyState: 4, dataUrl: 'big' },
+            { duration: 14, w: 640, h: 360, area: 10, paused: false, readyState: 4, dataUrl: 'right' }
+        ],
+        items[0].url
+    );
+    assert.equal(ok.get(items[0].url).src, 'right');
+});
+
+test('planThumbs：无效的 thumb 一律不参与', () => {
+    const popup = loadPopup();
+    const items = [{ url: 'https://v.tw/avc1/640x360/a.m3u8', durationSec: 10 }];
+    const assigned = popup.planThumbs(items, [
+        { duration: Infinity, w: 640, h: 360, area: 10, readyState: 4, dataUrl: 'inf' },
+        { duration: 10, w: 640, h: 360, area: 10, readyState: 1, dataUrl: 'notReady' },
+        { duration: 10, w: 640, h: 360, area: 0, readyState: 4, dataUrl: 'hidden' },
+        { duration: 10, w: 640, h: 360, area: 10, readyState: 4 }
+    ], null);
+    assert.equal(assigned.size, 0);
+});
+
+test('isSafePosterUrl：只接受 https 与 data:image', () => {
+    const popup = loadPopup();
+    assert.equal(popup.isSafePosterUrl('https://cdn.example.com/a.jpg'), true);
+    assert.equal(popup.isSafePosterUrl('data:image/jpeg;base64,AAA'), true);
+    assert.equal(popup.isSafePosterUrl('http://cdn.example.com/a.jpg'), false);
+    assert.equal(popup.isSafePosterUrl('blob:https://x.com/uuid'), false);
+    assert.equal(popup.isSafePosterUrl('javascript:alert(1)'), false);
+    assert.equal(popup.isSafePosterUrl(''), false);
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

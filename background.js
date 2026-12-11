@@ -3,6 +3,7 @@
 // 新增共享模块一律放 shared/，用 (function(global){…})(globalThis) 命名空间 IIFE 暴露。
 importScripts(
     'shared/protocol.js',
+    'shared/keys.js',
     'shared/base64.js',
     'shared/url.js',
     'shared/m3u8.js',
@@ -14,6 +15,7 @@ const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
 const MSG = FreeDlMsg;
+const KEYS = FreeDlKeys;
 const { bytesToBase64 } = FreeDlBase64;
 const { resolveUrl, normalizeOrigin } = FreeDlUrl;
 const { idToken, mediaKeyFor } = FreeDlMedia;
@@ -63,10 +65,6 @@ const detectedUrls = new Map();
 const tabTopOrigin = new Map();   // tabId → 顶层页面 origin
 const closedTabs = new Set();     // 已关闭标签页：条目仍保留
 
-const DETECT_KEY = 'detectedV2';
-const LEGACY_URL_KEY = 'detectedUrls';
-const LEGACY_PAGE_KEY = 'pageUrls';
-const DETECT_VERSION = 2;
 const MAX_URLS_PER_TAB = 50;
 const MAX_URLS_TOTAL = 500;
 const HOT_WINDOW_MS = 60 * 1000;
@@ -132,7 +130,7 @@ async function flushDetection() {
     }
 
     try {
-        await chrome.storage.session.set({ [DETECT_KEY]: { v: DETECT_VERSION, tabs } });
+        await chrome.storage.session.set({ [KEYS.VIDEOS]: { tabs } });
     } catch (e) {
         warn('persist detection failed:', e);
     }
@@ -302,44 +300,23 @@ function mergeTab(tabId, incoming) {
 
 async function restoreUrls() {
     try {
-        const data = await chrome.storage.session.get([DETECT_KEY, LEGACY_URL_KEY, LEGACY_PAGE_KEY]);
-        const v2 = data[DETECT_KEY];
+        const data = await chrome.storage.session.get(KEYS.VIDEOS);
+        const saved = data[KEYS.VIDEOS];
+        if (!saved || !saved.tabs) return;
 
-        if (v2 && v2.v === DETECT_VERSION && v2.tabs) {
-            for (const [tid, tab] of Object.entries(v2.tabs)) {
-                const tabId = Number(tid);
-                const perTab = new Map();
-                for (const [url, entry] of Object.entries((tab && tab.entries) || {})) {
-                    perTab.set(url, {
-                        origin: (entry && entry.origin) || '',
-                        title: (entry && entry.title) || '',
-                        docUrl: (entry && entry.docUrl) || '',
-                        lastSeen: (entry && entry.lastSeen) || 0
-                    });
-                }
-                if (perTab.size > 0) mergeTab(tabId, perTab);
-                if (tab && tab.closed) closedTabs.add(tabId);
+        for (const [tid, tab] of Object.entries(saved.tabs)) {
+            const tabId = Number(tid);
+            const perTab = new Map();
+            for (const [url, entry] of Object.entries((tab && tab.entries) || {})) {
+                perTab.set(url, {
+                    origin: (entry && entry.origin) || '',
+                    title: (entry && entry.title) || '',
+                    docUrl: (entry && entry.docUrl) || '',
+                    lastSeen: (entry && entry.lastSeen) || 0
+                });
             }
-            return;
-        }
-
-        // 旧格式：{ tabId: [url, ...] } + pageUrls
-        const legacyUrls = data[LEGACY_URL_KEY];
-        if (legacyUrls) {
-            const legacyPages = data[LEGACY_PAGE_KEY] || {};
-            for (const [tid, urls] of Object.entries(legacyUrls)) {
-                const tabId = Number(tid);
-                const origin = normalizeOrigin(legacyPages[tid] || '');
-                const perTab = new Map();
-                for (const url of Array.isArray(urls) ? urls : []) {
-                    if (typeof url === 'string') {
-                        perTab.set(url, { origin, title: '', lastSeen: 0 });
-                    }
-                }
-                if (perTab.size > 0) mergeTab(tabId, perTab);
-            }
-            await chrome.storage.session.remove([LEGACY_URL_KEY, LEGACY_PAGE_KEY]).catch(() => {});
-            scheduleFlush();
+            if (perTab.size > 0) mergeTab(tabId, perTab);
+            if (tab && tab.closed) closedTabs.add(tabId);
         }
     } catch (e) {
         warn('restoreUrls failed:', e);
@@ -508,7 +485,6 @@ function noteRecentMedia(tabId, url, captured) {
 let progressPort = null;
 let downloadQueue = []; // [{ taskId, url, tabId, videoName, status, percentage, cancelled }]
 
-const QUEUE_STORAGE_KEY = 'downloadQueue';
 const TASK_TIMEOUT_MS = 30 * 60 * 1000;
 const SEGMENT_TIMEOUT_MS = 30000;
 const PROXY_BATCH_SIZE = 3;
@@ -542,14 +518,14 @@ function queueSnapshot() {
 }
 
 function persistQueue() {
-    chrome.storage.session.set({ [QUEUE_STORAGE_KEY]: queueSnapshot() }).catch(() => {});
+    chrome.storage.session.set({ [KEYS.QUEUE]: queueSnapshot() }).catch(() => {});
 }
 
 // SW 被回收后，队列里的任务都是孤儿：不假装还能续传，明确告知
 async function restoreQueue() {
     try {
-        const data = await chrome.storage.session.get(QUEUE_STORAGE_KEY);
-        const saved = Array.isArray(data[QUEUE_STORAGE_KEY]) ? data[QUEUE_STORAGE_KEY] : [];
+        const data = await chrome.storage.session.get(KEYS.QUEUE);
+        const saved = Array.isArray(data[KEYS.QUEUE]) ? data[KEYS.QUEUE] : [];
         const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling' || t.status === 'saving');
         if (orphan) {
             // 被 SW 生命周期打断，不是用户的错，不该记成「下载失败」
@@ -597,6 +573,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             scheduleFlush();
             sendResponse({ success: true });
+            return true;
+        }
+
+        case MSG.clearHistory: {
+            // 必须由 SW 清：它还持有 historyCache，否则下次 recordHistory 会把旧记录整体写回
+            historyCache = {};
+            historyChain = Promise.resolve();
+            chrome.storage.local.remove(KEYS.HISTORY)
+                .catch((e) => warn('clear history failed:', e))
+                .finally(() => sendResponse({ success: true }));
             return true;
         }
 
@@ -709,7 +695,6 @@ function notifyTaskFinished(task) {
 
 // ========== Download History ==========
 // 存 storage.local：关掉 popup、重启浏览器后仍能标出「已下载」
-const HISTORY_KEY = 'downloadHistory';
 const HISTORY_VERSION = 1;
 const HISTORY_MAX = 200;
 const HISTORY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -720,8 +705,8 @@ let historyChain = Promise.resolve();
 async function loadHistory() {
     if (historyCache) return historyCache;
     try {
-        const data = await chrome.storage.local.get(HISTORY_KEY);
-        historyCache = data[HISTORY_KEY] || {};
+        const data = await chrome.storage.local.get(KEYS.HISTORY);
+        historyCache = data[KEYS.HISTORY] || {};
     } catch {
         historyCache = {};
     }
@@ -757,7 +742,7 @@ function recordHistory(task, outcome, error) {
         );
 
         historyCache = pruned;
-        await chrome.storage.local.set({ [HISTORY_KEY]: pruned });
+        await chrome.storage.local.set({ [KEYS.HISTORY]: pruned });
     }).catch(() => {
         // 写历史失败不能影响下载本身
     });

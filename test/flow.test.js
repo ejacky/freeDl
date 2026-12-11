@@ -204,7 +204,7 @@ test('下载成功写入历史（键按视频 ID 归一化）', async () => {
     await h.bg.startActualDownload(makeTask(VIDEO_WITH_ID));
     await h.settle(10);
 
-    const hist = h.localData.downloadHistory || {};
+    const hist = h.localData.history || {};
     assert.ok(hist[VIDEO_KEY], '应按 mediaKeyFor 写入历史');
     assert.equal(hist[VIDEO_KEY].ok, true);
     assert.equal(hist[VIDEO_KEY].v, 1);
@@ -220,7 +220,7 @@ test('分片失败写入失败历史并带原因', async () => {
     await h.bg.startActualDownload(makeTask(VIDEO_WITH_ID));
     await h.settle(10);
 
-    const hist = h.localData.downloadHistory || {};
+    const hist = h.localData.history || {};
     assert.ok(hist[VIDEO_KEY], '失败也要留记录');
     assert.equal(hist[VIDEO_KEY].ok, false);
     assert.match(hist[VIDEO_KEY].error, /分片/);
@@ -229,7 +229,7 @@ test('分片失败写入失败历史并带原因', async () => {
 test('SW 回收后的孤儿任务记为 interrupted，不写成失败', async () => {
     const h = createHarness({
         sessionData: {
-            downloadQueue: [{
+            queue: [{
                 taskId: 't1',
                 url: VIDEO_WITH_ID,
                 status: 'active',
@@ -242,7 +242,7 @@ test('SW 回收后的孤儿任务记为 interrupted，不写成失败', async ()
     await h.ready;
     await h.settle(5);
 
-    const hist = h.localData.downloadHistory || {};
+    const hist = h.localData.history || {};
     assert.equal(hist[VIDEO_KEY].outcome, 'interrupted');
 });
 
@@ -307,20 +307,6 @@ test('关闭标签页也保留条目并标记为 closed', async () => {
     assert.equal(tab.closed, true);
 });
 
-test('旧格式 session 数据能迁移到新结构', async () => {
-    const h = createHarness({
-        sessionData: {
-            detectedUrls: { 5: ['https://a.com/v/1.m3u8'] },
-            pageUrls: { 5: 'https://a.com' }
-        }
-    });
-    await h.ready;
-
-    const res = await h.bg.getAllDetectedUrls();
-    const tab = res.tabs.find(t => t.tabId === 5);
-    assert.ok(tab, '旧数据应被恢复');
-    assert.equal(tab.entries[0].origin, 'https://a.com');
-});
 
 test('Service Worker 与 content script 不再搬运数字数组', () => {
     const bg = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
@@ -396,4 +382,26 @@ test('SPA 路由变化：同一 documentId 下按路由分别取标题（X 首�
     const res = await h.bg.getAllDetectedUrls();
     const titles = res.tabs[0].entries.map((e) => e.title).sort();
     assert.deepEqual(titles, ['主页 / X', '推文标题']);
+});
+
+test('清除下载历史：由 SW 清，缓存不会把旧记录写回来', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+
+    // 先下载一次，产生一条历史
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/index.m3u8'));
+    await h.settle(10);
+    assert.equal(Object.keys(h.localData.history || {}).length, 1);
+
+    // 清除
+    const cleared = await h.emitMessage({ action: 'clearHistory' });
+    assert.equal(cleared.success, true);
+    assert.equal(Object.keys(h.localData.history || {}).length, 0);
+
+    // 再下载另一个视频：旧记录不能复活
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/other.m3u8'));
+    await h.settle(10);
+    const keys = Object.keys(h.localData.history || {});
+    assert.equal(keys.length, 1, `旧记录被写回来了: ${keys.join(',')}`);
 });

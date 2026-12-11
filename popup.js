@@ -4,6 +4,7 @@ const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
 const MSG = FreeDlMsg;
+const KEYS = FreeDlKeys;
 const { resolutionOf, resolutionLabel, RESOLUTION_RE, resolveUrl } = FreeDlUrl;
 const { formatDuration, parseDurationSeconds, collectVariantUrls, collectAudioUrls, detectAudioOnly } = FreeDlM3u8;
 const { mediaKeyFor, idToken, historyKeyFor, normalizeVideoUrl } = FreeDlMedia;
@@ -31,7 +32,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const thumbAttempted = new Set();  // 只尝试抓一次，失败不重试
 
     // 缩略图缓存：看过的视频下次打开也有图（storage.session，随浏览器退出清空）
-    const THUMB_CACHE_KEY = 'videoThumbs';
+    const THUMB_CACHE_KEY = KEYS.THUMBS;
     const THUMB_CACHE_MAX = 30;
     let thumbCache = {};
     let thumbCacheChain = Promise.resolve();
@@ -62,7 +63,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         e.preventDefault();
         const count = Object.keys(history).length;
         try {
-            await chrome.storage.local.remove('downloadHistory');
+            // 交给 SW 清：它持有 historyCache，直接删 storage 会在下次下载时被写回来
+            await chrome.runtime.sendMessage({ action: MSG.clearHistory });
         } catch {}
         history = {};
         applyHistoryToItems();
@@ -73,8 +75,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 另一个窗口下完的文件，这里同步过来
     if (chrome.storage.onChanged) {
         chrome.storage.onChanged.addListener((changes, area) => {
-            if (area !== 'local' || !changes.downloadHistory) return;
-            history = changes.downloadHistory.newValue || {};
+            if (area !== 'local' || !changes[KEYS.HISTORY]) return;
+            history = changes[KEYS.HISTORY].newValue || {};
             applyHistoryToItems();
             updateHistoryLink();
         });
@@ -108,8 +110,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     async function loadHistoryCache() {
         try {
-            const data = await chrome.storage.local.get('downloadHistory');
-            return data.downloadHistory || {};
+            const data = await chrome.storage.local.get(KEYS.HISTORY);
+            return data[KEYS.HISTORY] || {};
         } catch {
             return {};
         }
@@ -466,9 +468,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 后台下载失败时写入的最近一次错误（popup 关着也能看到）
     async function takeLastError() {
         try {
-            const { lastError } = await chrome.storage.session.get('lastError');
+            const { [KEYS.LAST_ERROR]: lastError } = await chrome.storage.session.get(KEYS.LAST_ERROR);
             if (!lastError) return null;
-            await chrome.storage.session.remove('lastError');
+            await chrome.storage.session.remove(KEYS.LAST_ERROR);
             const fresh = Date.now() - (lastError.at || 0) < 10 * 60 * 1000;
             return fresh ? lastError : null;
         } catch {

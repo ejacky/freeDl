@@ -1,5 +1,27 @@
 # Changelog
 
+## [2026-12-11] — 存储键收敛、删兼容代码、修「清除记录复活」 (v1.3.0)
+
+### 存储
+- 新增 `shared/keys.js`：background 与 popup 的存储键唯一来源，改名时不会漏
+- 键名语义化：`detectedV2`→`videos`、`downloadQueue`→`queue`、`downloadHistory`→`history`、
+  `videoThumbs`→`thumbs`
+- 未发布、无用户数据，因此**不做任何迁移**：升级后旧键不会再被读取
+
+### 删除兼容代码
+- `LEGACY_URL_KEY` / `LEGACY_PAGE_KEY` / `DETECT_VERSION` 与旧格式迁移分支（`restoreUrls` 45 → 20 行）
+- 连带删除「旧格式 session 数据能迁移」用例
+
+### 修复：清除记录会被后台缓存「复活」
+- popup 的「清除记录」只删 `storage.local`，而 background 还持有 `historyCache`（只加载一次的单例），
+  下次 `recordHistory` 会把整份旧缓存写回
+- 新增 `MSG.clearHistory`，由 SW 统一清缓存 + 存储；新增回归用例（下载 → 清除 → 再下载，历史只应有新记录）
+
+### 测试
+80 个用例（删 1 条迁移用例，加 1 条清除历史用例）
+
+---
+
 ## [2026-12-11] — 命名准确性、按组下钻、历史状态区分（v1.2.0）
 
 ### 命名：标题要跟着「页面+路由」走

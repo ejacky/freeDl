@@ -10,6 +10,7 @@
         downloadM3U8: 'downloadM3U8',               // { m3u8Url, videoName, tabId } → { success, taskId?, alreadyQueued?, error? }
         checkDownloadStatus: 'checkDownloadStatus', // → { isDownloading, queue }
         cancelDownload: 'cancelDownload',           // { taskId } → { success, error? }
+        clearHistory: 'clearHistory',               // → { success }（必须由 SW 清，否则它的内存缓存会把旧记录写回来）
 
         // ---- Service Worker → offscreen ----
         startStreamDownload: 'startStreamDownload', // { taskId, segments: [{ url, keyBase64?, ivHex? }], filename } → { success, result|error }

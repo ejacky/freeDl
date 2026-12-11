@@ -174,7 +174,8 @@ function createHarness() {
         DOMException,
         AbortSignal,
         atob,
-        btoa
+        btoa,
+        importScripts: () => {}
     };
 
     const fetched = [];
@@ -198,10 +199,14 @@ function createHarness() {
     fetchPlaylistText,
     getQueue: () => downloadQueue.slice(),
     setQueue: (q) => { downloadQueue = q; },
-    getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v]]))
+    getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v]])),
+    getAllDetectedUrls
 };`;
 
     vm.createContext(sandbox);
+    // background.js 顶部有 importScripts('media-key.js')，这里按同样顺序先把共用模块载入
+    const mediaKeySrc = fs.readFileSync(path.join(ROOT, 'media-key.js'), 'utf8');
+    vm.runInContext(mediaKeySrc, sandbox, { filename: 'media-key.js' });
     vm.runInContext(source + exportHook, sandbox, { filename: 'background.js' });
 
     const harness = {

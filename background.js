@@ -3,6 +3,10 @@ const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 
+// 与 popup 共用「同一个视频」的识别逻辑（MV3 非 module 的 SW 用 importScripts 加载）
+importScripts('media-key.js');
+const { idToken } = FreeDlMedia;
+
 // ========== Offscreen Document ==========
 let offscreenDocument = null;
 
@@ -46,6 +50,44 @@ const pageUrls = new Map();         // tabId → pageUrl
 const URL_STORAGE_KEY = 'detectedUrls';
 const PAGE_STORAGE_KEY = 'pageUrls';
 
+// ========== Media Activity ==========
+// 「正在播放」的信号：同一个视频 ID 的分片还在被持续请求。
+// 播放列表只在开始时请求一次，分片则一直在请求，所以活动时间能区分「正在看的」和「预加载过的」。
+const ACTIVITY_TTL_MS = 30 * 60 * 1000;
+const ACTIVITY_MAX_PER_TAB = 200;
+const mediaActivity = new Map(); // tabId → Map<token, lastSeenMs>
+
+function touchMediaActivity(tabId, url) {
+    if (!tabId || tabId <= 0) return;
+    const token = idToken(url);
+    if (!token) return;
+
+    let perTab = mediaActivity.get(tabId);
+    if (!perTab) {
+        perTab = new Map();
+        mediaActivity.set(tabId, perTab);
+    }
+    perTab.set(token, Date.now());
+
+    if (perTab.size > ACTIVITY_MAX_PER_TAB) {
+        const oldest = [...perTab.entries()].sort((a, b) => a[1] - b[1]);
+        const drop = perTab.size - ACTIVITY_MAX_PER_TAB;
+        for (let i = 0; i < drop; i++) perTab.delete(oldest[i][0]);
+    }
+}
+
+function activityOf(tabId) {
+    const perTab = mediaActivity.get(tabId);
+    if (!perTab) return {};
+    const now = Date.now();
+    const out = {};
+    for (const [token, ts] of perTab) {
+        if (now - ts > ACTIVITY_TTL_MS) perTab.delete(token);
+        else out[token] = ts;
+    }
+    return out;
+}
+
 function persistUrls(tabId) {
     chrome.storage.session.get([URL_STORAGE_KEY, PAGE_STORAGE_KEY]).then(data => {
         const urlAll = data[URL_STORAGE_KEY] || {};
@@ -67,6 +109,7 @@ function clearTabUrls(tabId) {
     if (!tabId || tabId <= 0) return;
     detectedUrls.delete(tabId);
     pageUrls.delete(tabId);
+    mediaActivity.delete(tabId);
     persistUrls(tabId);
     chrome.action.setIcon({ tabId, path: { 16: 'icons/icon-16.png' } }).catch(() => {});
 }
@@ -124,6 +167,8 @@ function setupWebRequestListener() {
             if (details.type === 'main_frame' && details.tabId > 0) {
                 clearTabUrls(details.tabId);
             }
+            // 任何请求都记一次活动时间：分片请求持续不断，能反映「哪个视频正在播放」
+            touchMediaActivity(details.tabId, details.url);
             if (isM3u8Url(details.url) && details.tabId > 0) {
                 addUrl(details.tabId, details.url, details.initiator || '');
             }
@@ -167,7 +212,8 @@ async function getAllDetectedUrls() {
         tabs.push({
             tabId: Number(tabId),
             pageUrl: pageUrls.get(tabId) || '',
-            urls: Array.from(urlSet)
+            urls: Array.from(urlSet),
+            activity: activityOf(tabId)
         });
     }
     // 也补一下 session 里有但内存没有的（SW 重启后未访问过的 tab）
@@ -181,7 +227,8 @@ async function getAllDetectedUrls() {
                 tabs.push({
                     tabId: id,
                     pageUrl: pageAll[tid] || '',
-                    urls
+                    urls,
+                    activity: activityOf(id)
                 });
             }
         }

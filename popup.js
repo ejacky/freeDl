@@ -15,6 +15,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let progressPort = null;
     let allItems = []; // { url, duration, isMaster, tabId, pageUrl, status, percentage, dom }
+    let currentVideoUrl = null;   // 「正在看的」那个视频
+    let showAllMode = false;      // 默认只看当前视频
 
     connectProgressPort();
     await detectVideo();
@@ -22,6 +24,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('refreshLink').addEventListener('click', (e) => {
         e.preventDefault();
         detectVideo();
+    });
+
+    document.getElementById('toggleAllLink').addEventListener('click', (e) => {
+        e.preventDefault();
+        showAllMode = !showAllMode;
+        renderVideoList();
     });
 
     // ========== Progress Port ==========
@@ -132,9 +140,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
 
             // 收集所有 tab 的 URL；order 保留检测顺序（越晚检测到越靠后）
+            const activityByTab = new Map();
             const flat = [];
             let order = 0;
             for (const tab of res.tabs) {
+                activityByTab.set(tab.tabId, tab.activity || {});
                 for (const url of tab.urls) {
                     flat.push({ url, tabId: tab.tabId, pageUrl: tab.pageUrl, order: order++ });
                 }
@@ -142,7 +152,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // 同一个视频的多码率清单 / 独立音轨在这里合并成一条
             const videos = await collectVideos(flat);
-            const result = videos.map(v => ({ ...v, status: 'idle', percentage: 0 }));
+            const result = videos.map(v => ({
+                ...v,
+                status: 'idle',
+                percentage: 0,
+                // 分片还在被请求的时间：判断「哪个视频正在看」
+                lastActivity: (activityByTab.get(v.tabId) || {})[idToken(v.url)] || 0
+            }));
 
             if (result.length === 0) {
                 const lastError = await takeLastError();
@@ -153,7 +169,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
 
             allItems = result;
-            showAllVideos(result);
+            currentVideoUrl = pickCurrentVideoUrl(result);
+            showAllMode = false;
+            renderVideoList();
 
             const lastError = await takeLastError();
             if (lastError) {
@@ -182,9 +200,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 校验、分组与合并逻辑在文件底部（顶层函数，便于单元测试）
 
     // ========== UI Rendering ==========
+    // 默认只显示「正在看的」那个视频，其余收在「显示全部」后面
+    function renderVideoList() {
+        const visible = (!showAllMode && currentVideoUrl)
+            ? allItems.filter(i => i.url === currentVideoUrl)
+            : allItems;
+
+        showAllVideos(visible);
+
+        const countEl = document.getElementById('videoCountText');
+        countEl.textContent = visible.length === allItems.length
+            ? `共 ${allItems.length} 条`
+            : `当前 1 / 共 ${allItems.length} 条`;
+
+        const toggle = document.getElementById('toggleAllLink');
+        if (allItems.length <= 1) {
+            toggle.classList.add('hidden');
+        } else {
+            toggle.classList.remove('hidden');
+            toggle.textContent = showAllMode ? '只看当前视频' : `显示全部 ${allItems.length} 个`;
+        }
+    }
+
     function showAllVideos(items) {
         videoListDiv.innerHTML = '';
-        document.getElementById('videoCountText').textContent = `共 ${items.length} 条`;
 
         // 按来源分组
         const groups = {};
@@ -345,8 +384,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
             // 从列表中移除
             allItems = allItems.filter(i => i.url !== item.url);
-            if (item.dom) item.dom.remove();
-            document.getElementById('videoCountText').textContent = `共 ${allItems.length} 条`;
+            if (currentVideoUrl === item.url) {
+                currentVideoUrl = pickCurrentVideoUrl(allItems);
+            }
+            renderVideoList();
             if (allItems.length === 0) {
                 showStatus('已清空所有视频链接', 'info');
             }
@@ -422,9 +463,7 @@ function sanitizeFileName(name) {
 // 下面这些函数放在顶层（不在 DOMContentLoaded 回调里），方便用 node --test 直接测。
 
 const RESOLUTION_RE = /(\d{2,4})x(\d{2,4})/;
-const RESOLUTION_SEGMENT_RE = /^\d{2,4}x\d{2,4}$/i;
 const AUDIO_SEGMENT_RE = /^(mp4a|audio|aac|opus|mp3|heaac)$/i;
-const ID_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 
 const MAX_VALIDATE_PER_GROUP = 3;
 const VALIDATE_CONCURRENCY = 6;
@@ -447,13 +486,9 @@ function parseDuration(lines) {
     return total > 0 ? formatDuration(total) : null;
 }
 
+// 与 SW 共用同一套识别逻辑（media-key.js）
 function normalizeVideoUrl(url) {
-    try {
-        const u = new URL(url);
-        return `${u.origin}${u.pathname}`;
-    } catch {
-        return url;
-    }
+    return FreeDlMedia.normalizeVideoUrl(url);
 }
 
 function resolveAgainst(ref, base) {
@@ -492,30 +527,33 @@ function resolutionLabel(url) {
     }
 }
 
-// 路径里像视频 ID 的段：够长、只含 url-safe 字符、数字够多、且不是 1280x720 这种分辨率
+// 与 SW 共用同一套识别逻辑（media-key.js）
 function looksLikeIdSegment(seg) {
-    if (seg.length < 8) return false;
-    if (!ID_SEGMENT_RE.test(seg)) return false;
-    if (RESOLUTION_SEGMENT_RE.test(seg)) return false;
-    return (seg.match(/\d/g) || []).length >= 4;
+    return FreeDlMedia.looksLikeIdSegment(seg);
 }
 
-// 同一视频的各个 rendition 共享路径里的视频 ID；没有 ID 时退化为整条 URL（不分组）
 function groupKeyFor(url) {
-    let u;
-    try {
-        u = new URL(url);
-    } catch {
-        return url;
+    return FreeDlMedia.mediaKeyFor(url);
+}
+
+function idToken(url) {
+    return FreeDlMedia.idToken(url);
+}
+
+// 当前正在看的视频：活动时间最新的那个；都没活动时退化为最近检测到的
+function pickCurrentVideoUrl(items) {
+    let best = null;
+    for (const item of items) {
+        if (!best) { best = item; continue; }
+        const a = item.lastActivity || 0;
+        const b = best.lastActivity || 0;
+        if (a !== b) {
+            if (a > b) best = item;
+            continue;
+        }
+        if ((item.order || 0) > (best.order || 0)) best = item;
     }
-    const segs = u.pathname.split('/').filter(Boolean);
-    let idx = -1;
-    // 末段是文件名，不参与 ID 判断（.m3u8 里的数字会让文件名被误判成 ID）
-    for (let i = 0; i < segs.length - 1; i++) {
-        if (looksLikeIdSegment(segs[i])) idx = i;
-    }
-    if (idx < 0) return u.origin + u.pathname;
-    return `${u.origin}/${segs.slice(0, idx + 1).join('/')}/`;
+    return best ? best.url : null;
 }
 
 // 组内优先：视频流优先于音轨，其次分辨率高的优先

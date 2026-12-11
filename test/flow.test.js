@@ -153,6 +153,27 @@ test('同一 URL 不允许重复入队', async () => {
     if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
 });
 
+test('分片活动按视频 ID 记录，能区分正在播放与预加载', async () => {
+    const h = createHarness();
+    await h.ready;
+
+    const onRequest = h.chrome.webRequest.onBeforeRequest;
+    const A = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/faFK3XvXN1jjGo5N.m3u8';
+    const Aseg = 'https://video.twimg.com/amplify_video/2130630582094995456/vid/avc1/640x360/seg-1.m4s';
+    const B = 'https://video.twimg.com/amplify_video/2128124366475202560/pl/avc1/1280x720/MQliBiUM6UC1Whip.m3u8';
+
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 5, url: B, initiator: 'https://x.com' }, {});
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 5, url: A, initiator: 'https://x.com' }, {});
+    await new Promise((r) => setTimeout(r, 5));
+    // 只有 A 还在被拉分片 → A 才是正在播放的
+    onRequest._emit({ type: 'xmlhttprequest', tabId: 5, url: Aseg, initiator: 'https://x.com' }, {});
+
+    const res = await h.bg.getAllDetectedUrls();
+    const tab = res.tabs.find((t) => t.tabId === 5);
+    assert.ok(tab, '应能拿到该标签页的检测结果');
+    assert.ok(tab.activity['2130630582094995456'] > tab.activity['2128124366475202560']);
+});
+
 test('整页导航会清掉该标签页之前的检测结果，SPA 请求不会', async () => {
     const h = createHarness();
     await h.ready;

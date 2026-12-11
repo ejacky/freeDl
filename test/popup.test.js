@@ -33,6 +33,7 @@ const MEDIA_PLAYLIST = [
 
 function loadPopup(fetchImpl) {
     const src = fs.readFileSync(path.join(ROOT, 'popup.js'), 'utf8');
+    const mediaKeySrc = fs.readFileSync(path.join(ROOT, 'media-key.js'), 'utf8');
     const sandbox = {
         document: { addEventListener: () => {} },
         chrome: {},
@@ -44,6 +45,8 @@ function loadPopup(fetchImpl) {
         fetch: fetchImpl || (async () => { throw new Error('fetch not configured'); })
     };
     vm.createContext(sandbox);
+    // popup.html 里 media-key.js 先于 popup.js 加载
+    vm.runInContext(mediaKeySrc, sandbox, { filename: 'media-key.js' });
     vm.runInContext(src, sandbox, { filename: 'popup.js' });
     return sandbox;
 }
@@ -142,6 +145,30 @@ test('validateM3u8：404 直接判定为非播放列表，403 仍保留为受限
     const info = await forbidden.validateM3u8('https://cdn.example.com/y.m3u8');
     assert.equal(info.needsProxy, true);
     assert.ok(!info.definitive);
+});
+
+test('idToken 能跨路径关联同一个视频（播放列表与分片）', () => {
+    const popup = loadPopup();
+    assert.equal(popup.idToken(X_URLS[0]), '2130630582094995456');
+    assert.equal(
+        popup.idToken('https://video.twimg.com/amplify_video/2130630582094995456/vid/avc1/640x360/seg-1.m4s'),
+        '2130630582094995456'
+    );
+    assert.equal(popup.idToken('https://cdn.example.com/hls/index.m3u8'), null);
+});
+
+test('pickCurrentVideoUrl：活动时间优先，其次最近检测', () => {
+    const popup = loadPopup();
+    assert.equal(popup.pickCurrentVideoUrl([
+        { url: 'a', lastActivity: 0, order: 1 },
+        { url: 'b', lastActivity: 500, order: 0 },
+        { url: 'c', lastActivity: 500, order: 5 }
+    ]), 'c');
+    assert.equal(popup.pickCurrentVideoUrl([
+        { url: 'x', lastActivity: 0, order: 2 },
+        { url: 'y', lastActivity: 0, order: 7 }
+    ]), 'y');
+    assert.equal(popup.pickCurrentVideoUrl([]), null);
 });
 
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {

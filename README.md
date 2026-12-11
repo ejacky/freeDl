@@ -14,7 +14,7 @@ FreeDl 是一款 Chrome Manifest V3 扩展，用于检测并下载网页中的 m
 - 🖼️ **缩略图** — 从页面 `<video>` 当前帧本地绘制（不上传），拿不到时显示占位
 - 🔐 **AES-128 解密** — 加密的 HLS（`#EXT-X-KEY:METHOD=AES-128`）自动取密钥、按分片解密后再拼接
 - 🎬 **主播放列表** — 遇到 master playlist 自动选取最高码率的子流
-- 🛡️ **防盗链回退** — 扩展直连被拒时，改由 content script 在页面上下文代取（带 cookie 与 Referer）
+- 🛡️ **防盗链回退** — 扩展直连被拒时，改由 content script 在页面上下文代取（带 Referer；先带 cookie，被 CORS 拒绝时自动降级为不带，成功模式按源记忆）
 - 📥 **流式下载** — offscreen document 分段下载并合并，SW 不持有大块二进制
 - 📊 **实时进度** — 弹窗内显示下载进度、百分比和状态，支持排队与取消
 - 🔗 **多链接支持** — 检测到多条视频链接时可选
@@ -70,7 +70,7 @@ freeDI/
 | 组件 | 角色 |
 |------|------|
 | **background.js** | Service Worker：`webRequest` 抓 m3u8 URL 并持久化；维护下载队列、任务状态与取消；解析播放列表并调度下载 |
-| **content.js** | 注入页面的内容脚本：接收 SW 请求，在页面上下文里 `fetch` 播放列表与分片（分片以 base64 回传） |
+| **content.js** | 注入页面的内容脚本：接收 SW 请求，在页面上下文里 `fetch` 播放列表与分片（同源带 cookie；跨域先带 cookie，被 CORS 拒绝时降级为不带并记住可用模式；分片以 base64 回传） |
 | **offscreen.js** | Offscreen Document：分段下载、重试、严格失败判定与 Blob 组装。**唯一创建 Blob URL 的地方**（MV3 SW 不提供 `URL.createObjectURL`） |
 | **popup.js** | 弹窗 UI：展示视频列表、校验可读性、连接进度端口、启动/取消任务 |
 

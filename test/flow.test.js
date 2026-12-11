@@ -112,6 +112,23 @@ test('代理路径：分片走 content script（base64），在 offscreen 组装
     assert.equal(Buffer.from(appended[0].base64, 'base64').toString(), 'bytes-of-https://cdn.example.com/v/seg0.ts');
 });
 
+test('直连与页面代理都失败：错误保留两条通道各自的原因', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => ({ ok: false, status: 403, text: async () => '' });
+    h.chrome.tabs.handlers.fetchM3U8 = () => ({ success: false, error: 'Failed to fetch' });
+
+    await h.bg.startActualDownload(makeTask('https://cdn.example.com/v/index.m3u8'));
+    await h.settle(5);
+
+    assert.equal(h.downloads.calls.length, 0, '失败时不应触发浏览器下载');
+    assert.equal(
+        h.storageData.lastError.error,
+        '获取播放列表失败（直连 HTTP 403；代理 Failed to fetch）'
+    );
+    assert.deepEqual(h.bg.getQueue(), []);
+});
+
 test('取消：被取消的任务不会保存，队列里的下一个自动开始', async () => {
     const h = createHarness();
     await h.ready;

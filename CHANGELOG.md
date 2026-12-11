@@ -1,5 +1,41 @@
 # Changelog
 
+## [2026-12-12] — 修复：CDN 只回 Allow-Origin 时页面代理取流失败（Failed to fetch）
+
+### 现象
+下载报「获取播放列表失败（直连 HTTP 403；代理 Failed to fetch）」：页面自身能正常播放，
+但扩展的直连与页面代理两条通道都失败。
+
+### 根因
+两条通道各自失败，缺一不可：
+
+- **直连**：后台 SW 发起的请求没有页面 Referer，被 CDN 的 Cloudflare 防盗链规则拒绝 → 403。
+  这是设计里本来就该触发「改走页面代理」的信号。
+- **代理**：`content.js` 对所有请求写死 `credentials: 'include'`。该 CDN 只回
+  `Access-Control-Allow-Origin: <页面源>`，**不回** `Access-Control-Allow-Credentials`；
+  带凭据的跨域请求会被浏览器按 CORS 拒绝，fetch 抛 `TypeError: Failed to fetch`。
+  页面自己的播放器（hls.js 默认不带凭据）因此能正常播放，只有我们的代理失败。
+
+### 修复
+- `content.js` 改为「凭据模式降级」：同源只带 cookie；跨域先带 cookie，失败（CORS/网络错误、
+  HTTP 非 2xx、返回内容不是 m3u8、空分片）再换成浏览器默认的不带 cookie 重试；
+  成功后按源记住可用模式，长视频的几百个分片不会重复试错；超时不重试，避免等待翻倍。
+- 两种模式都失败时，错误里带两种模式各自的原因（如
+  `请求失败：带 cookie=Failed to fetch；不带 cookie=HTTP 403`）。
+- 需要 cookie 的源行为不变（第一次带 cookie 就成功）；同源请求不参与降级。
+
+### 测试
+新增 `test/content.test.js`（vm + 假 chrome/fetch，10 个用例：降级成功、cookie 源不重试、同源、
+403 降级、200 非 m3u8 重试、双失败错误、超时不重试、分片 base64、空分片、成功模式缓存）与一条
+flow 用例（两条通道都失败时 `lastError` 保留原文）。合计 **94** 个用例，`npm test`（含
+`tsc --noEmit`）全绿。
+
+### 不做
+- 用 `declarativeNetRequest` 给扩展请求改写 Referer，让直连也过防盗链（要新增权限，单独评估）
+- `all_frames` / 按 frameId 路由代理
+
+---
+
 ## [2026-12-11] — 渲染层首次有自动化覆盖（阶段 3 第一步）
 
 ### 为什么

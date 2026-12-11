@@ -32,6 +32,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderVideoList();
     });
 
+    // 每个标签页只取一次标题（多标签页时避免重复查询）
+    async function loadTabTitles(tabIds) {
+        const map = new Map();
+        await Promise.all(tabIds.map(async (tabId) => {
+            try {
+                const tab = await chrome.tabs.get(tabId);
+                const name = sanitizeFileName(tab?.title || '');
+                if (name) map.set(tabId, name);
+            } catch {
+                /* 没有 tabs 权限或标签页已关闭 */
+            }
+        }));
+        return map;
+    }
+
+    function hostFallbackName(pageUrl) {
+        if (!pageUrl) return '';
+        try {
+            return sanitizeFileName(new URL(pageUrl).hostname);
+        } catch {
+            return '';
+        }
+    }
+
     // ========== Progress Port ==========
     function connectProgressPort() {
         try {
@@ -168,6 +192,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return;
             }
 
+            // 视频名称：同一个标签页只查一次标题，拿不到就用域名兜底
+            const titleByTab = await loadTabTitles([...new Set(result.map(i => i.tabId))]);
+            for (const item of result) {
+                item.baseName = titleByTab.get(item.tabId) || hostFallbackName(item.pageUrl);
+            }
+            composeDisplayNames(result);
+
             allItems = result;
             currentVideoUrl = pickCurrentVideoUrl(result);
             showAllMode = false;
@@ -270,7 +301,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="item-top">
                 <span class="url-number">${index}.</span>
                 <div class="url-text-container">
-                    <div class="url-text">${truncateUrl(item.url, 50)}</div>
+                    <div class="item-title" title="${escapeHtml(item.url)}">${escapeHtml(item.displayName || item.url)}</div>
                     <div class="item-meta">
                         ${item.duration !== '未知' ? `<span class="video-duration">时长: ${item.duration}</span>` : ''}
                         ${resolutionLabel(item.url) ? `<span class="video-duration">${resolutionLabel(item.url)}</span>` : ''}
@@ -351,7 +382,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         try {
             const tabId = item.tabId || (await getActiveTab()).id;
-            const videoName = await getDefaultVideoName(item);
+            // 显示什么名字就存成什么名字
+            const videoName = item.baseName || await getDefaultVideoName(item);
 
             const res = await chrome.runtime.sendMessage({
                 action: 'downloadM3U8',
@@ -444,8 +476,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 });
 
-function truncateUrl(url, max) {
-    return url.length <= max ? url : url.substring(0, max - 3) + '...';
+// 标题来自页面，是不可信文本：拼进 innerHTML 前必须转义
+function escapeHtml(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+}
+
+// 同一页面的多个视频标题相同，用序号区分（序号只用于显示，不进文件名）
+function composeDisplayNames(items) {
+    const counts = new Map();
+    for (const item of items) {
+        const base = (item.baseName || '').trim();
+        if (!base) continue;
+        counts.set(base, (counts.get(base) || 0) + 1);
+    }
+
+    const seen = new Map();
+    items.forEach((item, index) => {
+        const base = (item.baseName || '').trim();
+        if (!base) {
+            item.displayName = `视频 ${index + 1}`;
+            return;
+        }
+        if ((counts.get(base) || 0) <= 1) {
+            item.displayName = base;
+            return;
+        }
+        const n = (seen.get(base) || 0) + 1;
+        seen.set(base, n);
+        item.displayName = n === 1 ? base : `${base}（${n}）`;
+    });
+    return items;
 }
 
 function sanitizeFileName(name) {

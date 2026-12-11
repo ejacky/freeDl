@@ -171,6 +171,36 @@ test('pickCurrentVideoUrl：活动时间优先，其次最近检测', () => {
     assert.equal(popup.pickCurrentVideoUrl([]), null);
 });
 
+test('composeDisplayNames：同名视频加序号区分', () => {
+    const popup = loadPopup();
+    const items = [
+        { baseName: '推文标题' },
+        { baseName: '推文标题' },
+        { baseName: '推文标题' }
+    ];
+    popup.composeDisplayNames(items);
+    assert.deepEqual(items.map((i) => i.displayName), ['推文标题', '推文标题（2）', '推文标题（3）']);
+});
+
+test('composeDisplayNames：不同名不加序号，空名用序号兜底', () => {
+    const popup = loadPopup();
+    const items = [
+        { baseName: 'A' },
+        { baseName: 'B' },
+        { baseName: '' },
+        { baseName: '  ' }
+    ];
+    popup.composeDisplayNames(items);
+    assert.deepEqual(items.map((i) => i.displayName), ['A', 'B', '视频 3', '视频 4']);
+});
+
+test('escapeHtml：页面标题里的标签不会注入 DOM', () => {
+    const popup = loadPopup();
+    assert.equal(popup.escapeHtml('<img src=x onerror=1>'), '&lt;img src=x onerror=1&gt;');
+    assert.equal(popup.escapeHtml('a & "b"'), 'a &amp; &quot;b&quot;');
+    assert.equal(popup.escapeHtml(null), '');
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

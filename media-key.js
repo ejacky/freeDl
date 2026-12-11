@@ -55,5 +55,20 @@
         }
     }
 
-    global.FreeDlMedia = { looksLikeIdSegment, idToken, mediaKeyFor, normalizeVideoUrl };
+    // 下载历史的键：同一个视频的不同码率 / master / 换 token 都应命中同一条记录。
+    // 没有 ID 且 URL 带 query 时不匹配（query 往往就是身份，宁可漏报也不要误标「已下载」）
+    function historyKeyFor(url) {
+        if (!url) return null;
+        if (idToken(url)) return mediaKeyFor(url);
+        let u;
+        try {
+            u = new URL(url);
+        } catch {
+            return null;
+        }
+        if (u.search || u.hash) return null;
+        return `${u.origin}${u.pathname}`;
+    }
+
+    global.FreeDlMedia = { looksLikeIdSegment, idToken, mediaKeyFor, normalizeVideoUrl, historyKeyFor };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

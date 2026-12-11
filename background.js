@@ -407,6 +407,8 @@ function sendQueueUpdate() {
 
 // 显式终态：popup 不再靠百分比/队列消失去猜结果
 function notifyTaskFinished(task) {
+    recordHistory(task, task.outcome, task.errorMessage);
+
     if (!progressPort) return;
     try {
         progressPort.postMessage({
@@ -420,6 +422,62 @@ function notifyTaskFinished(task) {
             live: !!task.live
         });
     } catch {}
+}
+
+// ========== Download History ==========
+// 存 storage.local：关掉 popup、重启浏览器后仍能标出「已下载」
+const HISTORY_KEY = 'downloadHistory';
+const HISTORY_VERSION = 1;
+const HISTORY_MAX = 200;
+const HISTORY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+let historyCache = null;
+let historyChain = Promise.resolve();
+
+async function loadHistory() {
+    if (historyCache) return historyCache;
+    try {
+        const data = await chrome.storage.local.get(HISTORY_KEY);
+        historyCache = data[HISTORY_KEY] || {};
+    } catch {
+        historyCache = {};
+    }
+    return historyCache;
+}
+
+// 串行写入：两个任务几乎同时完成时不会互相覆盖
+function recordHistory(task, outcome, error) {
+    if (outcome !== 'downloaded' && outcome !== 'failed' && outcome !== 'interrupted') return;
+
+    const key = FreeDlMedia.historyKeyFor(task.url);
+    if (!key) return;
+
+    historyChain = historyChain.then(async () => {
+        const all = await loadHistory();
+        all[key] = {
+            v: HISTORY_VERSION,
+            name: task.videoName || '',
+            filename: task.filename || '',
+            at: Date.now(),
+            ok: outcome === 'downloaded',
+            outcome,
+            live: !!task.live,
+            error: outcome === 'downloaded' ? '' : (error || '')
+        };
+
+        const now = Date.now();
+        const pruned = Object.fromEntries(
+            Object.entries(all)
+                .filter(([, entry]) => entry && now - (entry.at || 0) <= HISTORY_TTL_MS)
+                .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+                .slice(0, HISTORY_MAX)
+        );
+
+        historyCache = pruned;
+        await chrome.storage.local.set({ [HISTORY_KEY]: pruned });
+    }).catch(() => {
+        // 写历史失败不能影响下载本身
+    });
 }
 
 async function downloadM3U8Video(m3u8Url, videoName, tabId) {

@@ -19,6 +19,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let showAllMode = false;      // 默认只看当前视频
     let queueList = [];           // 最近一次队列快照
     let queueByKey = new Map();   // mediaKey → 队列任务
+    let history = {};             // downloadHistory 缓存
 
     connectProgressPort();
     await detectVideo();
@@ -33,6 +34,28 @@ document.addEventListener('DOMContentLoaded', async () => {
         showAllMode = !showAllMode;
         renderVideoList();
     });
+
+    document.getElementById('clearHistoryLink').addEventListener('click', async (e) => {
+        e.preventDefault();
+        const count = Object.keys(history).length;
+        try {
+            await chrome.storage.local.remove('downloadHistory');
+        } catch {}
+        history = {};
+        applyHistoryToItems();
+        updateHistoryLink();
+        showStatus(count ? `已清除 ${count} 条下载记录` : '没有下载记录', 'info');
+    });
+
+    // 另一个窗口下完的文件，这里同步过来
+    if (chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'local' || !changes.downloadHistory) return;
+            history = changes.downloadHistory.newValue || {};
+            applyHistoryToItems();
+            updateHistoryLink();
+        });
+    }
 
     // 每个标签页只取一次标题（多标签页时避免重复查询）
     async function loadTabTitles(tabIds) {
@@ -56,6 +79,35 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch {
             return '';
         }
+    }
+
+    async function loadHistoryCache() {
+        try {
+            const data = await chrome.storage.local.get('downloadHistory');
+            return data.downloadHistory || {};
+        } catch {
+            return {};
+        }
+    }
+
+    // 把历史合并进每一行；队列中的行由 resolveStatus 保持为进行态
+    function applyHistoryToItems() {
+        for (const item of allItems) {
+            const key = historyKeyFor(item.url);
+            item.historyKey = key;
+            const entry = key ? history[key] : null;
+            item.baseStatus = baseStatusFromHistory(entry);
+            item.live = !!(entry && entry.live);
+            item.errorMessage = entry && entry.ok === false ? (entry.error || '') : '';
+            item.status = resolveStatus(item, queueByKey);
+            refreshItemDom(item);
+        }
+    }
+
+    function updateHistoryLink() {
+        const link = document.getElementById('clearHistoryLink');
+        if (!link) return;
+        link.classList.toggle('hidden', Object.keys(history).length === 0);
     }
 
     // ========== Progress Port ==========
@@ -210,6 +262,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             composeDisplayNames(result);
 
             allItems = result;
+            history = await loadHistoryCache();
+            applyHistoryToItems();
+            updateHistoryLink();
             currentVideoUrl = pickCurrentVideoUrl(result);
             showAllMode = false;
             renderVideoList();
@@ -615,6 +670,17 @@ function mediaKeyFor(url) {
 
 function idToken(url) {
     return FreeDlMedia.idToken(url);
+}
+
+function historyKeyFor(url) {
+    return FreeDlMedia.historyKeyFor(url);
+}
+
+// 历史记录 → 基础状态（与队列无关的那一层）
+function baseStatusFromHistory(entry) {
+    if (!entry) return 'available';
+    if (entry.outcome === 'interrupted') return 'interrupted';
+    return entry.ok ? 'downloaded' : 'failed';
 }
 
 // 状态优先级：暂不支持 > 保存中 > 下载中 > 排队中 > 取消中 > 中断 > 失败 > 已下载 > 可下载

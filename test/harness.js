@@ -26,24 +26,35 @@ function URLWithoutBlob(input, base) {
 }
 URLWithoutBlob.prototype = URL.prototype;
 
-function createHarness() {
+function createHarness(options = {}) {
     const storageData = {};
-    const storage = {
-        session: {
+    const localData = {};
+
+    function makeArea(store) {
+        return {
             async get(keys) {
-                if (typeof keys === 'string') return { [keys]: storageData[keys] };
+                if (typeof keys === 'string') return { [keys]: store[keys] };
                 const out = {};
-                for (const key of keys || Object.keys(storageData)) out[key] = storageData[key];
+                for (const key of keys || Object.keys(store)) out[key] = store[key];
                 return out;
             },
             async set(obj) {
-                Object.assign(storageData, obj);
+                Object.assign(store, obj);
             },
             async remove(key) {
-                delete storageData[key];
+                delete store[key];
             }
-        }
+        };
+    }
+
+    const storage = {
+        session: makeArea(storageData),
+        local: makeArea(localData)
     };
+
+    // 允许测试预置存储（例如模拟 SW 被回收前残留的队列）
+    Object.assign(storageData, options.sessionData || {});
+    Object.assign(localData, options.localData || {});
 
     const downloadsEvent = makeEvent();
     const downloads = {
@@ -216,6 +227,7 @@ function createHarness() {
         chrome,
         storage,
         storageData,
+        localData,
         downloads,
         action,
         offscreen,

@@ -242,6 +242,25 @@ test('nextBaseStatus：取消不改状态，重试成功覆盖失败', () => {
     assert.equal(popup.nextBaseStatus('downloaded', 'interrupted', 'SW 回收').baseStatus, 'interrupted');
 });
 
+test('historyKeyFor：同 ID 不同码率/不同 token 同键，无 ID 带 query 不匹配', () => {
+    const popup = loadPopup();
+    const a = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
+    const b = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/mp4a/32000/y.m3u8';
+    assert.equal(popup.historyKeyFor(a), popup.historyKeyFor(b));
+    assert.equal(popup.historyKeyFor(a), popup.historyKeyFor(`${a}?token=zzz`));
+    // 无 ID 且带 query：宁可漏报，也不把两个不同视频判成一个
+    assert.equal(popup.historyKeyFor('https://cdn.example.com/play.m3u8?v=1'), null);
+    assert.equal(popup.historyKeyFor('https://cdn.example.com/hls/index.m3u8'), 'https://cdn.example.com/hls/index.m3u8');
+});
+
+test('baseStatusFromHistory：无记录=可下载，中断与失败要区分', () => {
+    const popup = loadPopup();
+    assert.equal(popup.baseStatusFromHistory(undefined), 'available');
+    assert.equal(popup.baseStatusFromHistory({ ok: true }), 'downloaded');
+    assert.equal(popup.baseStatusFromHistory({ ok: false }), 'failed');
+    assert.equal(popup.baseStatusFromHistory({ ok: false, outcome: 'interrupted' }), 'interrupted');
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

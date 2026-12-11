@@ -193,6 +193,59 @@ test('重复入队返回 alreadyQueued，不再当成失败', async () => {
     if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
 });
 
+const VIDEO_WITH_ID = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
+const VIDEO_KEY = 'https://video.twimg.com/amplify_video/2130630582094995456/';
+
+test('下载成功写入历史（键按视频 ID 归一化）', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+
+    await h.bg.startActualDownload(makeTask(VIDEO_WITH_ID));
+    await h.settle(10);
+
+    const hist = h.localData.downloadHistory || {};
+    assert.ok(hist[VIDEO_KEY], '应按 mediaKeyFor 写入历史');
+    assert.equal(hist[VIDEO_KEY].ok, true);
+    assert.equal(hist[VIDEO_KEY].v, 1);
+    assert.equal(hist[VIDEO_KEY].filename, 'video.mp4');
+});
+
+test('分片失败写入失败历史并带原因', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'fail';
+
+    await h.bg.startActualDownload(makeTask(VIDEO_WITH_ID));
+    await h.settle(10);
+
+    const hist = h.localData.downloadHistory || {};
+    assert.ok(hist[VIDEO_KEY], '失败也要留记录');
+    assert.equal(hist[VIDEO_KEY].ok, false);
+    assert.match(hist[VIDEO_KEY].error, /分片/);
+});
+
+test('SW 回收后的孤儿任务记为 interrupted，不写成失败', async () => {
+    const h = createHarness({
+        sessionData: {
+            downloadQueue: [{
+                taskId: 't1',
+                url: VIDEO_WITH_ID,
+                status: 'active',
+                percentage: 40,
+                videoName: 'a',
+                tabId: 7
+            }]
+        }
+    });
+    await h.ready;
+    await h.settle(5);
+
+    const hist = h.localData.downloadHistory || {};
+    assert.equal(hist[VIDEO_KEY].outcome, 'interrupted');
+});
+
 test('整页导航会清掉该标签页之前的检测结果，SPA 请求不会', async () => {
     const h = createHarness();
     await h.ready;

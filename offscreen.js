@@ -32,7 +32,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             return true;
 
         case 'appendProxyChunks':
-            return appendProxyChunks(message, sendResponse);
+            appendProxyChunks(message, sendResponse);
+            return true;
 
         case 'finishProxyTask':
             return finishProxyTask(message, sendResponse);
@@ -93,19 +94,22 @@ async function downloadToBlob(segments, abortSignal, taskId) {
         throw new Error('没有可下载的分片');
     }
 
-    log('Starting stream download:', segments.length, 'segments');
+    // 兼容旧的纯 URL 数组
+    const list = segments.map(s => (typeof s === 'string' ? { url: s } : s));
+
+    log('Starting stream download:', list.length, 'segments');
 
     const parts = [];
     let totalBytes = 0;
     let completed = 0;
     let lastPct = -1;
 
-    for (let i = 0; i < segments.length; i += BATCH_SIZE) {
+    for (let i = 0; i < list.length; i += BATCH_SIZE) {
         if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-        const batch = segments.slice(i, i + BATCH_SIZE);
+        const batch = list.slice(i, i + BATCH_SIZE);
         const results = await Promise.allSettled(
-            batch.map((url, idx) => downloadSegment(url, i + idx, abortSignal))
+            batch.map((seg, idx) => downloadSegment(seg, i + idx, abortSignal))
         );
 
         const failures = [];
@@ -116,7 +120,7 @@ async function downloadToBlob(segments, abortSignal, taskId) {
                 parts.push(result.value);
                 totalBytes += result.value.size;
                 completed++;
-                const pct = Math.min(99, Math.round(completed / segments.length * 100));
+                const pct = Math.min(99, Math.round(completed / list.length * 100));
                 if (pct !== lastPct) {
                     lastPct = pct;
                     sendProgress({
@@ -124,8 +128,8 @@ async function downloadToBlob(segments, abortSignal, taskId) {
                         taskId,
                         percentage: pct,
                         current: completed,
-                        total: segments.length,
-                        message: `下载中... ${pct}% (${completed}/${segments.length})`
+                        total: list.length,
+                        message: `下载中... ${pct}% (${completed}/${list.length})`
                     });
                 }
             } else {
@@ -138,7 +142,7 @@ async function downloadToBlob(segments, abortSignal, taskId) {
 
         // 任一分片失败即中止：宁可报错，也不产出中段缺失的文件
         if (failures.length > 0) {
-            throw new Error(`分片 ${failures[0].index + 1}/${segments.length} 下载失败：${failures[0].error}`);
+            throw new Error(`分片 ${failures[0].index + 1}/${list.length} 下载失败：${failures[0].error}`);
         }
     }
 
@@ -157,7 +161,10 @@ async function downloadToBlob(segments, abortSignal, taskId) {
     return { totalSize: blob.size, finalBlobUrl };
 }
 
-async function downloadSegment(url, index, abortSignal, retries = SEGMENT_RETRIES) {
+async function downloadSegment(seg, index, abortSignal, retries = SEGMENT_RETRIES) {
+    const url = typeof seg === 'string' ? seg : seg.url;
+    const keyBase64 = typeof seg === 'string' ? null : seg.keyBase64;
+    const ivHex = typeof seg === 'string' ? null : seg.ivHex;
     let lastError = new Error('分片下载失败');
 
     for (let attempt = 1; attempt <= retries; attempt++) {
@@ -176,9 +183,15 @@ async function downloadSegment(url, index, abortSignal, retries = SEGMENT_RETRIE
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const blob = await response.blob();
             if (blob.size === 0) throw new Error('空分片');
-            return blob;
+
+            if (!keyBase64) return blob;
+
+            // AES-128：解密失败不重试（重试也解不开），直接抛出
+            const plain = await decryptBytes(new Uint8Array(await blob.arrayBuffer()), keyBase64, ivHex);
+            return new Blob([plain], { type: 'video/mp4' });
         } catch (e) {
             if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (e && e.name === 'DecryptError') throw e;
             lastError = e.name === 'AbortError' ? new Error('请求超时') : e;
             if (attempt === retries) break;
             await sleep(2000 * attempt);
@@ -192,21 +205,61 @@ async function downloadSegment(url, index, abortSignal, retries = SEGMENT_RETRIE
     throw lastError;
 }
 
-// ========== Proxy Task (content script 取字节，这里组装) ==========
-function appendProxyChunks(message, sendResponse) {
+// ========== AES-128 解密 ==========
+const cryptoKeyCache = new Map();
+
+function hexToBytes(hex) {
+    const clean = String(hex || '').toLowerCase().padStart(32, '0').slice(-32);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+        out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+    }
+    return out;
+}
+
+async function decryptBytes(bytes, keyBase64, ivHex) {
+    const keyBytes = base64ToBytes(keyBase64);
+    if (keyBytes.byteLength !== 16) throw new Error(`密钥长度异常（${keyBytes.byteLength} 字节）`);
+
+    let key = cryptoKeyCache.get(keyBase64);
+    if (!key) {
+        key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
+        cryptoKeyCache.set(keyBase64, key);
+    }
+
+    try {
+        const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(ivHex) }, key, bytes);
+        return new Uint8Array(plain);
+    } catch (e) {
+        const err = new Error(`解密失败：${e.message}`);
+        err.name = 'DecryptError';
+        throw err;
+    }
+}
+
+// ========== Proxy Task (content script 取字节，这里解密并组装) ==========
+async function appendProxyChunks(message, sendResponse) {
     if (!proxyBuffer || proxyBuffer.taskId !== message.taskId) {
         sendResponse({ success: false, error: '代理任务不存在' });
-        return true;
+        return;
     }
 
     const chunks = Array.isArray(message.chunks) ? message.chunks : [];
-    for (const base64 of chunks) {
-        const bytes = base64ToBytes(base64);
-        proxyBuffer.parts.push(bytes);
-        proxyBuffer.size += bytes.byteLength;
+    try {
+        for (const chunk of chunks) {
+            const base64 = typeof chunk === 'string' ? chunk : chunk.base64;
+            let bytes = base64ToBytes(base64);
+
+            const keyBase64 = typeof chunk === 'string' ? null : chunk.keyBase64;
+            if (keyBase64) bytes = await decryptBytes(bytes, keyBase64, chunk.ivHex);
+
+            proxyBuffer.parts.push(bytes);
+            proxyBuffer.size += bytes.byteLength;
+        }
+        sendResponse({ success: true, size: proxyBuffer.size });
+    } catch (e) {
+        sendResponse({ success: false, error: e.message });
     }
-    sendResponse({ success: true, size: proxyBuffer.size });
-    return true;
 }
 
 function finishProxyTask(message, sendResponse) {

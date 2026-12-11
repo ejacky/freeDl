@@ -26,6 +26,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     let history = {};             // downloadHistory 缓存
     const thumbAttempted = new Set();  // 只尝试抓一次，失败不重试
 
+    // 缩略图缓存：看过的视频下次打开也有图（storage.session，随浏览器退出清空）
+    const THUMB_CACHE_KEY = 'videoThumbs';
+    const THUMB_CACHE_MAX = 30;
+    let thumbCache = {};
+    let thumbCacheChain = Promise.resolve();
+
     connectProgressPort();
     await detectVideo();
 
@@ -101,6 +107,43 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch {
             return {};
         }
+    }
+
+    // ========== 缩略图缓存 ==========
+    async function loadThumbCache() {
+        try {
+            const data = await chrome.storage.session.get(THUMB_CACHE_KEY);
+            thumbCache = data[THUMB_CACHE_KEY] || {};
+        } catch {
+            thumbCache = {};
+        }
+    }
+
+    function applyThumbCache(items) {
+        for (const item of items) {
+            if (item.thumb || !item.mediaKey) continue;
+            const entry = thumbCache[item.mediaKey];
+            if (!entry || !entry.src) continue;
+            item.thumb = { src: entry.src, kind: entry.kind || 'frame' };
+        }
+    }
+
+    function persistThumbs(entries) {
+        if (!entries.length) return;
+
+        thumbCacheChain = thumbCacheChain.then(async () => {
+            const now = Date.now();
+            for (const entry of entries) {
+                if (!entry.mediaKey || !entry.thumb || !entry.thumb.src) continue;
+                thumbCache[entry.mediaKey] = {
+                    src: entry.thumb.src,
+                    kind: entry.thumb.kind || 'frame',
+                    at: now
+                };
+            }
+            thumbCache = pruneThumbCache(thumbCache, THUMB_CACHE_MAX);
+            await chrome.storage.session.set({ [THUMB_CACHE_KEY]: thumbCache });
+        }).catch(() => {});
     }
 
     // 把历史合并进每一行；队列中的行由 resolveStatus 保持为进行态
@@ -279,15 +322,24 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return;
             }
             if (!res.tabs || res.tabs.length === 0) {
-                showStatus('未检测到视频链接 · 打开视频并播放后重试', 'error');
+                const orphans = [...new Set((res.orphans || []).map(d => d.url))];
+                if (orphans.length > 0) {
+                    const first = orphans[0].length > 70 ? orphans[0].slice(0, 70) + '…' : orphans[0];
+                    showStatus(`未识别到播放列表 · 最近 ${orphans.length} 个媒体请求（未关联到标签页），例如 ${first}`, 'error');
+                    statusDiv.title = orphans.slice(0, 6).join('\n');
+                } else {
+                    showStatus('未检测到视频链接 · 打开视频并播放后重试', 'error');
+                }
                 return;
             }
 
             const activityByTab = new Map();
             const flat = [];
+            const debugRecent = [];
             let order = 0;
             for (const tab of res.tabs) {
                 activityByTab.set(tab.tabId, tab.activity || {});
+                for (const item of (tab.debug || [])) debugRecent.push(item);
                 for (const entry of (tab.entries || [])) {
                     flat.push({
                         url: entry.url,
@@ -302,6 +354,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
             }
 
+            // 一条都没捕获到：把「看到过哪些媒体请求」暴露出来，区分「没看到」和「识别丢了」
+            if (flat.length === 0) {
+                const seen = [...new Set(debugRecent.map(d => d.url))];
+                const orphans = [...new Set((res.orphans || []).map(d => d.url))];
+                const all = seen.concat(orphans.filter(u => !seen.includes(u)));
+
+                if (all.length > 0) {
+                    const first = all[0].length > 70 ? all[0].slice(0, 70) + '…' : all[0];
+                    showStatus(`未识别到播放列表 · 最近 ${all.length} 个媒体请求，例如 ${first}`, 'error');
+                    statusDiv.title = all.slice(0, 6).join('\n');
+                } else {
+                    showStatus('未检测到视频链接 · 打开视频并播放后重试', 'error');
+                }
+                return;
+            }
+
             activeTabIdCache = await getActiveTabId();
             sourceGroups = buildSourceGroups(flat);
             sourceGroups.sort((a, b) => b.lastSeen - a.lastSeen);
@@ -312,9 +380,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             if (videos.length === 0) {
                 const lastError = await takeLastError();
-                showStatus(lastError
-                    ? `未检测到可用链接，上次下载失败：${lastError.error}`
-                    : '捕获到链接，但没有可下载的视频（可能已失效）', 'error');
+                if (lastError) {
+                    showStatus(`未检测到可用链接，上次下载失败：${lastError.error}`, 'error');
+                } else {
+                    showStatus(`捕获到 ${flat.length} 条链接，但都没解析成视频（播放列表可能已过期，刷新页面后重试）`, 'error');
+                    statusDiv.title = flat.slice(0, 6).map(e => e.url).join('\n');
+                }
                 return;
             }
 
@@ -324,8 +395,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             const result = videos.map(v => {
                 const source = sourceGroups.find(g => g.tabId === v.tabId && g.origin === (v.pageUrl || ''))
                     || { origin: v.pageUrl || '', title: '', closed: false };
-                const info = tabInfo.get(v.tabId);
-                const baseName = source.title || (info && info.title) || hostFallbackName(source.origin);
+                // 名称只认条目自己的标题快照：组的标题是「第一个页面」的，
+                // 用它会让同站其它视频都叫同一个名字（就是「老的视频名称」）
+                const baseName = v.title || hostFallbackName(source.origin);
 
                 return {
                     ...v,
@@ -347,6 +419,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             allItems = result;
             history = await loadHistoryCache();
+            await loadThumbCache();
+            applyThumbCache(result);
             applyHistoryToItems();
             updateHistoryLink();
             currentVideoUrl = pickCurrentVideoUrl(result);
@@ -513,6 +587,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         <span class="item-status ${item.status}">${escapeHtml(statusLabel(item, queueList))}</span>
                         ${item.needsProxy ? '<span class="proxy-tag" title="扩展直连被拒，下载时会改走页面上下文">受限</span>' : ''}
                         ${item.hasSeparateAudio ? '<span class="audio-tag" title="该源把音轨单独提供，下载结果为无声视频">音轨分离</span>' : ''}
+                        ${item.encrypted ? '<span class="proxy-tag" title="HLS AES-128 加密，下载时会自动解密">加密</span>' : ''}
                     </div>
                     <div class="item-error hidden"></div>
                 </div>
@@ -592,26 +667,36 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (!thumbs || thumbs.length === 0) return;
 
             const assigned = planThumbs(items, thumbs, currentVideoUrl);
+            const fresh = [];
             for (const item of items) {
                 const thumb = assigned.get(item.url);
                 if (!thumb) continue;
                 item.thumb = thumb;
                 applyThumb(item);
+                fresh.push({ mediaKey: item.mediaKey, thumb });
             }
+            persistThumbs(fresh);
         }));
     }
 
     async function requestThumbs(tabId) {
         try {
             const res = await Promise.race([
-                chrome.tabs.sendMessage(tabId, { action: 'getVideoThumbs' }),
+                // 注入到所有 frame：跨域 iframe 里的播放器也能拿到
+                chrome.scripting.executeScript({
+                    target: { tabId, allFrames: true },
+                    func: collectThumbsInFrame
+                }),
                 new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1500))
             ]);
-            // 旧版本 content script 不会回 v:1，直接当没有
-            if (!res || res.v !== 1 || !Array.isArray(res.thumbs)) return null;
-            return res.thumbs;
+
+            const thumbs = [];
+            for (const frame of (res || [])) {
+                if (frame && Array.isArray(frame.result)) thumbs.push(...frame.result);
+            }
+            return thumbs.slice(0, 12);   // 跨 frame 汇总后限流
         } catch {
-            return null;
+            return null;   // 无权限 / 页面不可注入 / 超时 —— 不重试
         }
     }
 
@@ -1054,20 +1139,20 @@ function thumbDurationMatches(thumb, item) {
         Math.abs(thumb.duration - item.durationSec) <= THUMB_DURATION_TOLERANCE;
 }
 
-// 信息不足时按不匹配处理：先占位，不错配
-function thumbResolutionMatches(thumb, url) {
+// 分辨率距离：只作为「同一时长下谁更像」的排序依据，不再拿来否决
+function resolutionDistance(thumb, url) {
     const target = resolutionPair(url);
-    if (!target || !thumb.w || !thumb.h) return false;
-    return (target.w === thumb.w && target.h === thumb.h) ||
-        (target.w === thumb.h && target.h === thumb.w);
+    if (!target || !thumb.w || !thumb.h) return 0;   // 信息不足就不参与区分
+
+    const direct = Math.abs(target.w - thumb.w) + Math.abs(target.h - thumb.h);
+    const swapped = Math.abs(target.w - thumb.h) + Math.abs(target.h - thumb.w);
+    return Math.min(direct, swapped);
 }
 
-// 当前正在播放的那条：分辨率只在双方都有信息时才做否决
-function resolutionCompatible(thumb, url) {
-    const target = resolutionPair(url);
-    if (!target || !thumb.w || !thumb.h) return true;
-    return (target.w === thumb.w && target.h === thumb.h) ||
-        (target.w === thumb.h && target.h === thumb.w);
+// 参数形式 / 无扩展名的播放列表，例如 .../video?format=m3u8
+function looksLikePlaylistUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    return /\.(m3u8|m3u)([?#]|$)/i.test(url) || /[?&=_-]m3u8(?:[?&#=_-]|$)/i.test(url);
 }
 
 function toThumb(thumb) {
@@ -1090,22 +1175,21 @@ function planThumbs(items, thumbs, currentVideoUrl) {
 
     const usedThumbs = new Set();
 
-    // 1) 当前正在看的视频：只认「未暂停优先、面积最大」且时长与分辨率都对得上的
+    // 1) 当前正在看的视频：只按时长绑定（播放器的实际分辨率常与清单里的最高档不同，
+    //    在这里用分辨率否决会把正在播的那一行也变成占位）
     const currentItem = items.find(i => i.url === currentVideoUrl);
     if (currentItem) {
         const ordered = usable.slice().sort((a, b) =>
             (a.paused ? 1 : 0) - (b.paused ? 1 : 0) || (b.area || 0) - (a.area || 0)
         );
-        const playing = ordered.find(t =>
-            thumbDurationMatches(t, currentItem) && resolutionCompatible(t, currentItem.url)
-        );
+        const playing = ordered.find(t => thumbDurationMatches(t, currentItem));
         if (playing) {
             out.set(currentItem.url, toThumb(playing));
             usedThumbs.add(playing);
         }
     }
 
-    // 2) 其余行：时长与分辨率都要对上
+    // 2) 其余行：时长是硬条件；分辨率只在时长相同的情况下用来排序，不再否决
     const pairs = [];
     for (const item of items) {
         if (out.has(item.url)) continue;
@@ -1113,19 +1197,24 @@ function planThumbs(items, thumbs, currentVideoUrl) {
         for (const thumb of usable) {
             if (usedThumbs.has(thumb)) continue;
             if (!thumbDurationMatches(thumb, item)) continue;
-            if (!thumbResolutionMatches(thumb, item.url)) continue;
-            pairs.push({ item, thumb, diff: Math.abs(thumb.duration - item.durationSec) });
+
+            pairs.push({
+                item,
+                thumb,
+                diff: Math.abs(thumb.duration - item.durationSec),
+                resDist: resolutionDistance(thumb, item.url)
+            });
         }
     }
-    pairs.sort((a, b) => a.diff - b.diff);
+    pairs.sort((a, b) => a.diff - b.diff || a.resDist - b.resDist);
 
     const assignedItems = new Set();
     for (const pair of pairs) {
         if (assignedItems.has(pair.item.url) || usedThumbs.has(pair.thumb)) continue;
 
-        // 并列：同分且争用同一 item 或同一 thumb → 放弃
+        // 同分且争用同一 item 或同一 thumb → 无法判断，双方都占位
         const ambiguous = pairs.some(p =>
-            p !== pair && p.diff === pair.diff &&
+            p !== pair && p.diff === pair.diff && p.resDist === pair.resDist &&
             !assignedItems.has(p.item.url) && !usedThumbs.has(p.thumb) &&
             (p.thumb === pair.thumb || p.item === pair.item)
         );
@@ -1137,6 +1226,79 @@ function planThumbs(items, thumbs, currentVideoUrl) {
     }
 
     return out;
+}
+
+// 注入到每个 frame 里跑：必须是自包含函数（会 toString 序列化，不能引用外部变量）
+function collectThumbsInFrame() {
+    const MAX = 8;
+    const WIDTH = 160;
+    const QUALITY = 0.7;
+
+    const out = [];
+    let canvas = null;
+
+    const safePoster = (value) => {
+        if (!value || typeof value !== 'string') return null;
+        if (/^data:image\//i.test(value)) return value;
+        try {
+            const u = new URL(value, document.baseURI);
+            return u.protocol === 'https:' ? u.href : null;
+        } catch {
+            return null;
+        }
+    };
+
+    const videos = Array.prototype.slice.call(document.querySelectorAll('video'), 0, MAX);
+
+    for (const video of videos) {
+        const duration = Number(video.duration);
+        if (!Number.isFinite(duration) || duration <= 0) continue;
+
+        const rect = video.getBoundingClientRect();
+        const base = {
+            duration,
+            w: video.videoWidth || 0,
+            h: video.videoHeight || 0,
+            paused: !!video.paused,
+            readyState: video.readyState || 0,
+            area: Math.max(0, rect.width * rect.height)
+        };
+
+        let dataUrl = null;
+        try {
+            if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+                const height = Math.max(1, Math.round(WIDTH * video.videoHeight / video.videoWidth));
+                if (!canvas) canvas = document.createElement('canvas');
+                canvas.width = WIDTH;
+                canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    ctx.drawImage(video, 0, 0, WIDTH, height);
+                    dataUrl = canvas.toDataURL('image/jpeg', QUALITY);
+                }
+            }
+        } catch {
+            dataUrl = null;   // 跨域污染 canvas
+        }
+
+        if (dataUrl) {
+            out.push(Object.assign({}, base, { dataUrl }));
+        } else {
+            const poster = safePoster(video.poster);
+            if (poster) out.push(Object.assign({}, base, { posterUrl: poster }));
+        }
+    }
+
+    return out;
+}
+
+// 缩略图缓存裁剪：按写入时间保留最近 N 条
+function pruneThumbCache(cache, max) {
+    const entries = Object.entries(cache || {})
+        .filter(([, entry]) => entry && entry.src)
+        .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+        .slice(0, max);
+    return Object.fromEntries(entries);
 }
 
 // 当前正在看的视频：活动时间最新的那个；都没活动时退化为最近检测到的
@@ -1208,6 +1370,26 @@ function detectAudioOnly(lines, base) {
     return false;
 }
 
+// master 本身没有片段：取一个子清单算时长，失败就保持 0（界面退回「主播放列表」）
+async function fetchVariantDurationSec(url) {
+    try {
+        const response = await fetch(url, {
+            method: 'GET',
+            credentials: 'include',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!response.ok) return 0;
+
+        const text = await response.text();
+        if (!text.includes('#EXTM3U')) return 0;
+
+        return parseDurationSeconds(text.split('\n').map(l => l.trim()));
+    } catch {
+        return 0;
+    }
+}
+
 async function validateM3u8(url) {
     let response;
     try {
@@ -1246,17 +1428,30 @@ async function validateM3u8(url) {
     if (!hasVariants && !hasSegments) return { valid: false, definitive: true };
 
     const isMaster = hasVariants && !hasSegments;
-    const durationSec = parseDurationSeconds(lines);
+    const variantUrls = isMaster ? collectVariantUrls(lines, base) : [];
+    let durationSec = parseDurationSeconds(lines);
+
+    // master 自己没有 EXTINF：取一个子清单算时长（同一视频的各个变体时长相同）
+    if (isMaster && durationSec === 0 && variantUrls.length > 0) {
+        durationSec = await fetchVariantDurationSec(variantUrls[0]);
+    }
+
+    const encrypted = /#EXT-X-KEY:[^\n]*METHOD=AES-128/i.test(text);
+    const unsupported = /#EXT-X-BYTERANGE:/i.test(text) ||
+        /#EXT-X-KEY:[^\n]*METHOD=(?!NONE|AES-128)/i.test(text) ||
+        /#EXT-X-KEY:[^\n]*KEYFORMAT="?(?!identity)/i.test(text);
+
     return {
         valid: true,
         duration: durationSec > 0 ? formatDuration(durationSec) : null,
         durationSec,
         isMaster,
-        variantUrls: isMaster ? collectVariantUrls(lines, base) : [],
+        variantUrls,
         audioUrls: isMaster ? collectAudioUrls(lines, base) : [],
         audioOnly: !isMaster && detectAudioOnly(lines, base),
+        encrypted,
         // 下载器不支持的形态：提前标出来，不要让用户反复下载必然失败
-        unsupported: /#EXT-X-KEY:[^\n]*METHOD=(?!NONE)/i.test(text) || /#EXT-X-BYTERANGE:/i.test(text)
+        unsupported
     };
 }
 
@@ -1270,7 +1465,9 @@ function dropChildrenOfMasters(entries) {
         }
     }
     if (childKeys.size === 0) return entries;
-    return entries.filter(entry => !childKeys.has(normalizeVideoUrl(entry.url)));
+    // master 自己可能和它的变体同路径、只差 query（normalizeVideoUrl 会抹掉 query），
+    // 这时 master 会被自己的子流列表误删 —— 保留 master，只删子流
+    return entries.filter(entry => entry.isMaster || !childKeys.has(normalizeVideoUrl(entry.url)));
 }
 
 function entryWeight(entry) {
@@ -1321,11 +1518,17 @@ async function collectVideos(flat) {
         // 每组只验证前几个候选，避免几十条链接各发一次请求
         for (const cand of candidates.slice(0, MAX_VALIDATE_PER_GROUP)) {
             const info = await validateM3u8(cand.url);
-            if (info.definitive) continue;
+            if (info.definitive) {
+                // 网络捕获到、URL 明确是播放列表的条目：校验失败（签名过期 / 需要 Referer）时
+                // 不要静默消失，降级成「受限」让用户去尝试
+                if (!looksLikePlaylistUrl(cand.url)) continue;
+                info.needsProxy = true;
+            }
             chosen = {
                 url: cand.url,
                 tabId: cand.tabId || 0,
                 pageUrl: cand.pageUrl || '',
+                title: cand.title || '',
                 order: cand.order || 0,
                 duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
                 durationSec: info.durationSec || 0,
@@ -1334,6 +1537,7 @@ async function collectVideos(flat) {
                 variantUrls: info.variantUrls || [],
                 audioUrls: info.audioUrls || [],
                 audioOnly: !!info.audioOnly || isAudioPath(cand.url),
+                encrypted: !!info.encrypted,
                 unsupported: !!info.unsupported
             };
             break;

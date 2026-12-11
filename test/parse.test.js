@@ -6,7 +6,7 @@ const assert = require('node:assert');
 const { createHarness } = require('./harness');
 
 const h = createHarness();
-const { parseM3U8, resolveUrl, isMasterPlaylist, resolveMasterPlaylist } = h.bg;
+const { parseM3U8, resolveUrl, isMasterPlaylist, resolveMasterPlaylist, ivFromSequence } = h.bg;
 
 const MASTER = [
     '#EXTM3U',
@@ -80,14 +80,73 @@ test('parseM3U8 多个 EXT-X-MAP 保持出现顺序', () => {
     );
 });
 
-test('parseM3U8 遇到加密流明确报错', () => {
-    const encrypted = [
+test('parseM3U8 解析 AES-128 密钥与 IV（缺省按媒体序列号推导）', () => {
+    const playlist = [
         '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:7',
         '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+        '#EXTINF:4.0,',
+        'seg0.ts',
+        '#EXTINF:4.0,',
+        'seg1.ts'
+    ].join('\n');
+
+    const segments = parseM3U8(playlist, 'https://cdn.example.com/v/p.m3u8');
+    assert.equal(segments.length, 2);
+    assert.equal(segments[0].keyUri, 'https://cdn.example.com/v/key.bin');
+    assert.equal(segments[0].ivHex, ivFromSequence(7));
+    assert.equal(segments[1].ivHex, ivFromSequence(8));
+    assert.notEqual(segments[0].ivHex, segments[1].ivHex);
+});
+
+test('parseM3U8：显式 IV 优先，METHOD=NONE 之后恢复明文', () => {
+    const playlist = [
+        '#EXTM3U',
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x000102030405060708090a0b0c0d0e0f',
+        '#EXTINF:4.0,',
+        'a.ts',
+        '#EXT-X-KEY:METHOD=NONE',
+        '#EXTINF:4.0,',
+        'b.ts'
+    ].join('\n');
+
+    const segments = parseM3U8(playlist, 'https://cdn.example.com/v/p.m3u8');
+    assert.equal(segments[0].ivHex, '000102030405060708090a0b0c0d0e0f');
+    assert.equal(segments[1].keyUri, null);
+    assert.equal(segments[1].ivHex, null);
+});
+
+test('parseM3U8：init 段不加密', () => {
+    const playlist = [
+        '#EXTM3U',
+        '#EXT-X-MAP:URI="init.mp4"',
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+        '#EXTINF:4.0,',
+        'a.m4s'
+    ].join('\n');
+
+    const segments = parseM3U8(playlist, 'https://cdn.example.com/v/p.m3u8');
+    assert.equal(segments[0].isInit, true);
+    assert.equal(segments[0].keyUri, null);
+    assert.equal(segments[1].keyUri, 'https://cdn.example.com/v/key.bin');
+});
+
+test('parseM3U8：SAMPLE-AES 与非 identity KEYFORMAT 明确报错', () => {
+    const sampleAes = [
+        '#EXTM3U',
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k.bin"',
         '#EXTINF:4.0,',
         'seg0.ts'
     ].join('\n');
-    assert.throws(() => parseM3U8(encrypted, 'https://cdn.example.com/v/p.m3u8'), /加密流/);
+    assert.throws(() => parseM3U8(sampleAes, 'https://cdn.example.com/v/p.m3u8'), /加密方式/);
+
+    const drm = [
+        '#EXTM3U',
+        '#EXT-X-KEY:METHOD=AES-128,URI="k.bin",KEYFORMAT="com.apple.streamingkeydelivery"',
+        '#EXTINF:4.0,',
+        'seg0.ts'
+    ].join('\n');
+    assert.throws(() => parseM3U8(drm, 'https://cdn.example.com/v/p.m3u8'), /DRM/);
 });
 
 test('parseM3U8 遇到 BYTERANGE 明确报错', () => {

@@ -199,9 +199,12 @@ function pruneDetection() {
 }
 
 // 该 (tab, origin) 首次出现时抓一次标题快照：跨站/关标签页后标题不会退化成当前页标题
-function ensureTitle(tabId, origin) {
-    const key = `${tabId}|${origin}`;
-    if (!origin || titledKeys.has(key)) return;
+// 标题按「文档」抓：同站跳转/重载后 documentId 变了，才能拿到新页面的标题
+function ensureTitle(tabId, origin, documentId) {
+    if (!documentId && !origin) return;
+
+    const key = `${tabId}|${documentId || `origin:${origin}`}`;
+    if (titledKeys.has(key)) return;
     titledKeys.add(key);
 
     chrome.tabs.get(tabId).then(tab => {
@@ -209,9 +212,12 @@ function ensureTitle(tabId, origin) {
         if (!title) return;
         const perTab = detectedUrls.get(tabId);
         if (!perTab) return;
+
         let changed = false;
         for (const entry of perTab.values()) {
-            if (entry.origin === origin && !entry.title) {
+            if (entry.title) continue;
+            // 有 documentId 时只填本文档的条目，避免把新页面标题盖到旧条目上
+            if (documentId ? entry.documentId === documentId : entry.origin === origin) {
                 entry.title = title;
                 changed = true;
             }
@@ -220,7 +226,7 @@ function ensureTitle(tabId, origin) {
     }).catch(() => {});
 }
 
-function addUrl(tabId, url, pageUrl = '') {
+function addUrl(tabId, url, pageUrl = '', documentId = '') {
     if (tabId <= 0 || !url) return;
 
     const isFirstForTab = !detectedUrls.has(tabId);
@@ -235,11 +241,12 @@ function addUrl(tabId, url, pageUrl = '') {
     perTab.set(url, {
         origin: (existing && existing.origin) || origin || '',
         title: (existing && existing.title) || '',
+        documentId: (existing && existing.documentId) || documentId || '',
         lastSeen: Date.now()
     });
 
     closedTabs.delete(tabId);
-    if (origin) ensureTitle(tabId, origin);
+    if (origin || documentId) ensureTitle(tabId, origin, documentId);
 
     pruneDetection();
     scheduleFlush();
@@ -320,11 +327,22 @@ async function seedTabOrigins() {
     } catch {}
 }
 
+// 分片 / 密钥 / 图片 / 字幕不是播放列表：Yahoo 这类站点的分片路径里就带 /hls/
+const MEDIA_PART_RE = /\.(ts|m4s|mp4|m4a|aac|key|vtt|webvtt|jpg|jpeg|png|webp|gif)$/i;
+
 function isM3u8Url(url) {
     if (!url || typeof url !== 'string') return false;
-    return /\.(m3u8|hls)([?#]|$)/i.test(url) ||
-           /\/(playlist|index|master|stream)\.m3u8/i.test(url) ||
-           /\/(hls|stream|playlist|manifest)\//i.test(url);
+
+    // 只看 pathname：play.m3u8?src=video.mp4 这种不能被 query 里的后缀误杀
+    let pathname = url;
+    try {
+        pathname = new URL(url).pathname;
+    } catch {}
+    if (MEDIA_PART_RE.test(pathname)) return false;
+
+    return /\.(m3u8|m3u|hls)([?#]|$)/i.test(url) ||
+           // 参数形式 / 无扩展名：.../video?format=m3u8
+           /[?&=_-]m3u8(?:[?&#=_-]|$)/i.test(url);
 }
 
 function setupWebRequestListener() {
@@ -339,8 +357,11 @@ function setupWebRequestListener() {
             }
             // 任何请求都记一次活动时间：分片请求持续不断，能反映「哪个视频正在播放」
             touchMediaActivity(details.tabId, details.url);
-            if (isM3u8Url(details.url) && details.tabId > 0) {
-                addUrl(details.tabId, details.url, details.initiator || '');
+
+            const captured = isM3u8Url(details.url);
+            noteRecentMedia(details.tabId, details.url, captured);
+            if (captured && details.tabId > 0) {
+                addUrl(details.tabId, details.url, details.initiator || '', details.documentId || '');
             }
         },
         { urls: ['<all_urls>'] },
@@ -379,8 +400,11 @@ async function getAllDetectedUrls() {
     await detectReady;
 
     const tabs = [];
+    const seenTabs = new Set();
+
     for (const [tabId, perTab] of detectedUrls) {
         if (perTab.size === 0) continue;
+        seenTabs.add(Number(tabId));
 
         const entries = [...perTab.entries()].map(([url, entry]) => ({
             url,
@@ -394,11 +418,59 @@ async function getAllDetectedUrls() {
             closed: closedTabs.has(Number(tabId)),
             entries,
             urls: entries.map(e => e.url),
-            activity: activityOf(Number(tabId))
+            activity: activityOf(Number(tabId)),
+            debug: (recentMedia.get(Number(tabId)) || []).slice(-5)
         });
     }
 
-    return { success: true, tabs };
+    // 只看到过疑似媒体请求、没识别出播放列表的标签页也返回，便于排查「为什么没识别」
+    for (const [tabId, list] of recentMedia) {
+        const id = Number(tabId);
+        if (seenTabs.has(id) || !list || list.length === 0) continue;
+        tabs.push({
+            tabId: id,
+            closed: closedTabs.has(id),
+            entries: [],
+            urls: [],
+            activity: activityOf(id),
+            debug: list.slice(-5)
+        });
+    }
+
+    return { success: true, tabs, orphans: orphanMedia.slice(-5) };
+}
+
+// ========== 捕获诊断 ==========
+// 记录最近看到的「疑似媒体」请求：用来区分「请求根本没被看到」和「看到了但识别/校验丢了」
+const RECENT_MEDIA_MAX = 10;
+const recentMedia = new Map();   // tabId → [{ url, captured, at }]
+let orphanMedia = [];            // tabId <= 0 的媒体请求（worker 发起等）
+
+function looksMediaLike(url) {
+    return /\.(m3u8|m3u|mpd|mp4|m4s|ts)(\?|#|$)/i.test(url) ||
+           /[/?&=_-](m3u8|m3u|mpd|hls)([/?&#=_-]|$)/i.test(url) ||
+           /(manifest|playlist)/i.test(url);
+}
+
+function noteRecentMedia(tabId, url, captured) {
+    if (!url) return;
+    if (!captured && !looksMediaLike(url)) return;
+
+    const item = { url, captured: !!captured, at: Date.now() };
+
+    if (!tabId || tabId <= 0) {
+        orphanMedia.push(item);
+        if (orphanMedia.length > RECENT_MEDIA_MAX) orphanMedia = orphanMedia.slice(-RECENT_MEDIA_MAX);
+        return;
+    }
+
+    let list = recentMedia.get(tabId);
+    if (!list) {
+        list = [];
+        recentMedia.set(tabId, list);
+    }
+    list.push(item);
+    if (list.length > RECENT_MEDIA_MAX) list.splice(0, list.length - RECENT_MEDIA_MAX);
 }
 
 // ========== Download State ==========
@@ -751,6 +823,52 @@ async function fetchPlaylistText(url, tabId) {
     throw new Error(`获取播放列表失败（${errors.join('；')}）`);
 }
 
+// 密钥和分片一样会遇到鉴权：直连 → content script 代理
+async function fetchKeyBase64(uri, tabId) {
+    const errors = [];
+
+    try {
+        const res = await fetch(uri, {
+            credentials: 'include',
+            cache: 'no-cache',
+            signal: AbortSignal.timeout(PLAYLIST_TIMEOUT_MS)
+        });
+        if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (buf.byteLength !== 16) throw new Error(`密钥长度异常（${buf.byteLength} 字节）`);
+            return bytesToBase64(new Uint8Array(buf));
+        }
+        errors.push(`直连 HTTP ${res.status}`);
+    } catch (e) {
+        errors.push(`直连 ${e.message}`);
+    }
+
+    if (tabId) {
+        try {
+            const res = await withTimeout(
+                chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: uri }),
+                SEGMENT_TIMEOUT_MS,
+                '密钥请求'
+            );
+            if (res?.success && res.base64) return res.base64;
+            errors.push(`代理 ${res?.error || '无响应'}`);
+        } catch (e) {
+            errors.push(`代理 ${e.message}`);
+        }
+    }
+
+    throw new Error(`密钥获取失败（${errors.join('；')}）`);
+}
+
+function bytesToBase64(bytes) {
+    const CHUNK = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+}
+
 async function startActualDownload(task) {
     const { url, videoName, tabId } = task;
 
@@ -774,12 +892,26 @@ async function startActualDownload(task) {
         // 没有 ENDLIST 的清单是直播：内容会持续变化，历史里需要降级标注
         task.live = !/#EXT-X-ENDLIST/i.test(fetched.text);
 
+        // AES-128：把用到的密钥先取回来（同一 URI 只取一次），再交给下载器解密
+        const keyCache = new Map();
+        for (const seg of segments) {
+            if (seg.isInit || !seg.keyUri) continue;
+            if (!keyCache.has(seg.keyUri)) {
+                keyCache.set(seg.keyUri, await fetchKeyBase64(seg.keyUri, tabId));
+            }
+            seg.keyBase64 = keyCache.get(seg.keyUri);
+        }
+
         const filename = `${videoName}.mp4`;
         task.filename = filename;
         if (fetched.viaProxy && tabId) {
             await downloadViaContentScript(tabId, segments, filename, task);
         } else {
-            await downloadViaOffscreen(segments.map(s => s.url), filename, task);
+            await downloadViaOffscreen(segments.map(s => ({
+                url: s.url,
+                keyBase64: s.keyBase64 || null,
+                ivHex: s.ivHex || null
+            })), filename, task);
         }
 
         task.outcome = 'downloaded';
@@ -909,8 +1041,16 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
             const chunks = [];
             const failures = [];
             results.forEach((r, idx) => {
-                if (r.status === 'fulfilled') chunks.push(r.value);
-                else failures.push({ seg: batch[idx], error: r.reason?.message || '未知错误' });
+                if (r.status === 'fulfilled') {
+                    const seg = batch[idx];
+                    chunks.push({
+                        base64: r.value,
+                        keyBase64: seg.keyBase64 || null,
+                        ivHex: seg.ivHex || null
+                    });
+                } else {
+                    failures.push({ seg: batch[idx], error: r.reason?.message || '未知错误' });
+                }
             });
 
             if (failures.length > 0) {
@@ -919,7 +1059,12 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
                 throw new Error(`${label}下载失败（本批 ${failures.length}/${batch.length}）：${first.error}`);
             }
 
-            await sendToOffscreen({ action: 'appendProxyChunks', taskId: task.taskId, chunks });
+            const appended = await sendToOffscreen({
+                action: 'appendProxyChunks',
+                taskId: task.taskId,
+                chunks
+            });
+            if (!appended?.success) throw new Error(appended?.error || '分片解密/追加失败');
 
             completed += batch.length;
             task.percentage = Math.min(99, Math.round(completed / segments.length * 100));
@@ -1067,28 +1212,70 @@ function resolveUrl(url, baseUrl) {
 }
 
 // ========== M3U8 Parser ==========
+// 解析 #EXT-X-KEY 行；METHOD=NONE 返回 null，非 AES-128 / 非 identity KEYFORMAT 明确报错
+function parseKeyLine(line, baseUrl) {
+    const method = (line.match(/METHOD=([^,\s]+)/i) || [])[1] || '';
+    if (!method || /^NONE$/i.test(method)) return null;
+
+    const keyFormat = (line.match(/KEYFORMAT="?([^",\s]+)"?/i) || [])[1];
+    if (keyFormat && !/^identity$/i.test(keyFormat)) {
+        throw new Error('该视频使用 DRM（非 identity KEYFORMAT），暂不支持');
+    }
+    if (!/^AES-128$/i.test(method)) {
+        throw new Error(`暂不支持该加密方式（${method}）`);
+    }
+
+    const uriMatch = line.match(/URI="([^"]+)"/i) || line.match(/URI=([^,\s]+)/i);
+    if (!uriMatch) throw new Error('加密清单缺少密钥地址');
+    const uri = resolveUrl(uriMatch[1], baseUrl);
+    if (!uri) throw new Error('密钥地址无法解析');
+
+    const ivMatch = line.match(/IV=0x([0-9a-f]+)/i);
+    return { uri, ivHex: ivMatch ? padIvHex(ivMatch[1]) : null };
+}
+
+function padIvHex(hex) {
+    return String(hex).toLowerCase().padStart(32, '0').slice(-32);
+}
+
+// 缺省 IV：媒体序列号作为 128 位大端整数
+function ivFromSequence(seq) {
+    const hex = BigInt(seq).toString(16);
+    return hex.padStart(32, '0').slice(-32);
+}
+
 function parseM3U8(content, baseUrl) {
     const lines = content.split('\n');
     const segments = [];
 
-    // 加密流与 BYTERANGE 都还没实现：宁可明确报错，也不产出打不开的文件
-    if (/#EXT-X-KEY:[^\n]*METHOD=(?!NONE)/i.test(content)) {
-        throw new Error('该视频为加密流（EXT-X-KEY），暂不支持');
-    }
+    // BYTERANGE 仍未实现：宁可明确报错，也不产出打不开的文件
     if (/#EXT-X-BYTERANGE:/i.test(content)) {
         throw new Error('该清单使用 EXT-X-BYTERANGE 分段，暂不支持');
     }
+
+    let mediaSequence = 0;
+    const seqMatch = content.match(/#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i);
+    if (seqMatch) mediaSequence = Number(seqMatch[1]) || 0;
+
+    let currentKey = null;   // { uri, ivHex } | null
+    let mediaIndex = 0;      // 只数媒体分片，init 段不占序列号
 
     // 单趟扫描：EXT-X-MAP 按出现位置入队，多 init 时字节顺序才正确
     for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line) continue;
 
+        if (line.startsWith('#EXT-X-KEY:')) {
+            currentKey = parseKeyLine(line, baseUrl);
+            continue;
+        }
+
         if (line.startsWith('#EXT-X-MAP:')) {
             const mapMatch = line.match(/URI=["']?([^"'\s,]+)["']?/i);
             if (mapMatch) {
                 const initUrl = resolveUrl(mapMatch[1], baseUrl);
-                if (initUrl) segments.push({ url: initUrl, isInit: true });
+                // init 段本身不加密
+                if (initUrl) segments.push({ url: initUrl, isInit: true, keyUri: null, ivHex: null });
             }
             continue;
         }
@@ -1096,7 +1283,15 @@ function parseM3U8(content, baseUrl) {
 
         // 分片行。master playlist 的变体行也长这样，调用方会先用 isMasterPlaylist 拦掉
         const segUrl = resolveUrl(line, baseUrl);
-        if (segUrl) segments.push({ url: segUrl, isInit: false });
+        if (segUrl) {
+            segments.push({
+                url: segUrl,
+                isInit: false,
+                keyUri: currentKey ? currentKey.uri : null,
+                ivHex: currentKey ? (currentKey.ivHex || ivFromSequence(mediaSequence + mediaIndex)) : null
+            });
+            mediaIndex++;
+        }
     }
 
     // 兜底：清单里没有 #EXTINF 时，接受看起来像分片的行

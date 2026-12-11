@@ -105,8 +105,9 @@ function createHarness(options = {}) {
                     offscreen.proxy = { taskId: msg.taskId, parts: [], size: 0 };
                     return { success: true };
                 case 'appendProxyChunks': {
-                    for (const base64 of msg.chunks) {
-                        const bytes = Buffer.from(base64, 'base64');
+                    for (const chunk of msg.chunks) {
+                        const b64 = typeof chunk === 'string' ? chunk : chunk.base64;
+                        const bytes = Buffer.from(b64, 'base64');
                         offscreen.proxy.parts.push(bytes);
                         offscreen.proxy.size += bytes.length;
                     }
@@ -214,6 +215,9 @@ function createHarness(options = {}) {
     parseM3U8,
     resolveUrl,
     isMasterPlaylist,
+    isM3u8Url,
+    ivFromSequence,
+    parseKeyLine,
     resolveMasterPlaylist,
     fetchPlaylistText,
     getQueue: () => downloadQueue.slice(),

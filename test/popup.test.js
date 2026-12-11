@@ -261,17 +261,70 @@ test('baseStatusFromHistory：无记录=可下载，中断与失败要区分', (
     assert.equal(popup.baseStatusFromHistory({ ok: false, outcome: 'interrupted' }), 'interrupted');
 });
 
-test('validateM3u8：加密流与 BYTERANGE 标记为暂不支持', async () => {
-    const encrypted = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="k.bin"', '#EXTINF:4,', 'a.ts'].join('\n');
-    const p1 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => encrypted }));
-    assert.equal((await p1.validateM3u8('https://cdn.example.com/e.m3u8')).unsupported, true);
+test('pruneThumbCache：只保留最近的 N 条，坏数据丢弃', () => {
+    const popup = loadPopup();
+    const kept = popup.pruneThumbCache({
+        a: { src: 'sa', at: 1 },
+        b: { src: 'sb', at: 3 },
+        c: { src: 'sc', at: 2 },
+        d: { at: 4 },          // 没有 src
+        e: null                // 脏数据
+    }, 2);
+
+    assert.deepEqual(Object.keys(kept), ['b', 'c']);
+});
+
+test('validateM3u8：master 取子清单算时长，失败时退回未知', async () => {
+    const masterUrl = 'https://cdn.example.com/hls/master.m3u8';
+    const variantUrl = 'https://cdn.example.com/hls/720/index.m3u8';
+    const master = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000',
+        '720/index.m3u8'
+    ].join('\n');
+    const variant = ['#EXTM3U', '#EXTINF:4.0,', 'a.ts', '#EXTINF:4.0,', 'b.ts'].join('\n');
+
+    const ok = loadPopup(async (url) => ({
+        ok: true,
+        status: 200,
+        url,
+        text: async () => (url === masterUrl ? master : variant)
+    }));
+    const info = await ok.validateM3u8(masterUrl);
+    assert.equal(info.isMaster, true);
+    assert.equal(info.durationSec, 8);
+    assert.equal(info.duration, '0:08');
+
+    // 子清单取不到 → 保留「主播放列表」语义
+    const failing = loadPopup(async (url) => (
+        url === masterUrl
+            ? { ok: true, status: 200, url, text: async () => master }
+            : { ok: false, status: 404, url, text: async () => '' }
+    ));
+    const info2 = await failing.validateM3u8(masterUrl);
+    assert.equal(info2.durationSec, 0);
+    assert.equal(info2.duration, null);
+});
+
+test('validateM3u8：AES-128 标记为加密而非不支持，SAMPLE-AES 与 BYTERANGE 仍不支持', async () => {
+    const aes = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="k.bin"', '#EXTINF:4,', 'a.ts'].join('\n');
+    const p1 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => aes }));
+    const info1 = await p1.validateM3u8('https://cdn.example.com/e.m3u8');
+    assert.equal(info1.encrypted, true);
+    assert.equal(info1.unsupported, false);
+
+    const sample = ['#EXTM3U', '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k.bin"', '#EXTINF:4,', 'a.ts'].join('\n');
+    const p2 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => sample }));
+    assert.equal((await p2.validateM3u8('https://cdn.example.com/s.m3u8')).unsupported, true);
 
     const byterange = ['#EXTM3U', '#EXTINF:4,', '#EXT-X-BYTERANGE:10@0', 'a.m4s'].join('\n');
-    const p2 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => byterange }));
-    assert.equal((await p2.validateM3u8('https://cdn.example.com/b.m3u8')).unsupported, true);
+    const p3 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => byterange }));
+    assert.equal((await p3.validateM3u8('https://cdn.example.com/b.m3u8')).unsupported, true);
 
     const normal = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => '#EXTM3U\n#EXTINF:4,\na.ts' }));
-    assert.equal((await normal.validateM3u8('https://cdn.example.com/n.m3u8')).unsupported, false);
+    const info4 = await normal.validateM3u8('https://cdn.example.com/n.m3u8');
+    assert.equal(info4.unsupported, false);
+    assert.equal(info4.encrypted, false);
 });
 
 test('buildSourceGroups：按 (tabId, origin) 分组，同源不同标签页不合并', () => {
@@ -346,16 +399,27 @@ test('planThumbs：4 个视频各得一张图，且与分辨率一致', () => {
     assert.equal(assigned.get(items[3].url).src, 'd4');
 });
 
-test('planThumbs：分辨率信息不足或并列时宁可占位', () => {
+test('planThumbs：分辨率信息不足时，唯一才匹配，多候选就占位', () => {
     const popup = loadPopup();
 
-    // 无分辨率信息（URL 里没有 WxH）→ 不走启发式
-    const noRes = popup.planThumbs(
+    // 条目无分辨率信息，但只有一个同时长候选 → 匹配
+    const unique = popup.planThumbs(
         [{ url: 'https://cdn.example.com/v/a.m3u8', durationSec: 10 }],
         [{ duration: 10, w: 640, h: 360, area: 10, paused: true, readyState: 4, dataUrl: 'x' }],
         null
     );
-    assert.equal(noRes.size, 0);
+    assert.equal(unique.size, 1);
+
+    // 同一时长有两个候选 → 无法判断，占位
+    const ambiguous = popup.planThumbs(
+        [{ url: 'https://cdn.example.com/v/a.m3u8', durationSec: 10 }],
+        [
+            { duration: 10, w: 640, h: 360, area: 10, paused: true, readyState: 4, dataUrl: 'x' },
+            { duration: 10, w: 480, h: 270, area: 10, paused: true, readyState: 4, dataUrl: 'y' }
+        ],
+        null
+    );
+    assert.equal(ambiguous.size, 0);
 
     // 同分辨率 + 同时长，两个条目只有一个 thumb → 并列，全部放弃
     const tie = popup.planThumbs(
@@ -367,6 +431,42 @@ test('planThumbs：分辨率信息不足或并列时宁可占位', () => {
         null
     );
     assert.equal(tie.size, 0);
+});
+
+test('planThumbs：当前视频不再被分辨率否决（码率切换后仍能出图）', () => {
+    const popup = loadPopup();
+    // 清单是最高档 1280×720，播放器实际渲染 640×360 —— 之前会因此变灰
+    const items = [{ url: 'https://v.tw/avc1/1280x720/cur.m3u8', durationSec: 14 }];
+    const assigned = popup.planThumbs(
+        items,
+        [{ duration: 14, w: 640, h: 360, area: 500, paused: false, readyState: 4, dataUrl: 'frame' }],
+        items[0].url
+    );
+    assert.equal(assigned.get(items[0].url).src, 'frame');
+});
+
+test('looksLikePlaylistUrl：只认明确的播放列表形态', () => {
+    const popup = loadPopup();
+    assert.equal(popup.looksLikePlaylistUrl('https://cdn.example.com/v/index.m3u8'), true);
+    assert.equal(popup.looksLikePlaylistUrl('https://cdn.example.com/v/index.m3u8?token=a'), true);
+    assert.equal(popup.looksLikePlaylistUrl('https://cdn.example.com/play?format=m3u8'), true);
+    assert.equal(popup.looksLikePlaylistUrl('https://dsb.yahoo.co.jp/api/v1/stream'), false);
+});
+
+test('collectVideos：播放列表校验失败时降级保留为「受限」，不静默消失', async () => {
+    const popup = loadPopup(async () => ({ ok: false, status: 404, url: '', text: async () => '' }));
+
+    const kept = await popup.collectVideos([
+        { url: 'https://cdn.example.com/v/index.m3u8', tabId: 1, pageUrl: 'https://a.com', order: 0 }
+    ]);
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].needsProxy, true);
+
+    // 泛匹配命中但不是播放列表 → 仍然丢弃
+    const dropped = await popup.collectVideos([
+        { url: 'https://cdn.example.com/api/stream/123', tabId: 2, pageUrl: 'https://b.com', order: 1 }
+    ]);
+    assert.equal(dropped.length, 0);
 });
 
 test('planThumbs：当前视频优先，且时长对不上就不绑定', () => {
@@ -413,6 +513,35 @@ test('isSafePosterUrl：只接受 https 与 data:image', () => {
     assert.equal(popup.isSafePosterUrl('blob:https://x.com/uuid'), false);
     assert.equal(popup.isSafePosterUrl('javascript:alert(1)'), false);
     assert.equal(popup.isSafePosterUrl(''), false);
+});
+
+test('dropChildrenOfMasters：master 与变体同路径（只差 query）时不能把 master 自己删掉', () => {
+    const popup = loadPopup();
+    const masterUrl = 'https://gw-yvpub.yahoo.co.jp/v1/hls/123/video.m3u8?https=1&token=a';
+    const variantUrl = 'https://gw-yvpub.yahoo.co.jp/v1/hls/123/video.m3u8?bw=771&token=a';
+
+    const kept = popup.dropChildrenOfMasters([
+        { url: masterUrl, isMaster: true, variantUrls: [variantUrl], audioUrls: [] },
+        { url: variantUrl, isMaster: false, variantUrls: [], audioUrls: [] }
+    ]);
+    assert.deepEqual(kept.map((e) => e.url), [masterUrl]);
+});
+
+test('collectVideos：master 与变体同路径时仍能产出一条视频', async () => {
+    const masterUrl = 'https://gw-yvpub.yahoo.co.jp/v1/hls/123/video.m3u8?https=1&token=a';
+    const master = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=771',
+        'video.m3u8?bw=771&token=a'
+    ].join('\n');
+
+    const popup = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => master }));
+    const items = await popup.collectVideos([
+        { url: masterUrl, tabId: 1, pageUrl: 'https://news.yahoo.co.jp', order: 0 }
+    ]);
+
+    assert.equal(items.length, 1);
+    assert.equal(items[0].isMaster, true);
 });
 
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {

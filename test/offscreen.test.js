@@ -28,17 +28,18 @@ function loadOffscreen() {
         DOMException,
         atob,
         btoa,
+        crypto: require('node:crypto').webcrypto,
         window: { addEventListener: () => {} }
     };
     vm.createContext(sandbox);
-    vm.runInContext(src, sandbox, { filename: 'offscreen.js' });
+    vm.runInContext(`${src}\n;globalThis.__off = { decryptBytes, hexToBytes };`, sandbox, { filename: 'offscreen.js' });
 
     assert.equal(listeners.length, 1, 'offscreen 应注册一个消息监听器');
-    return listeners[0];
+    return { listener: listeners[0], api: sandbox.__off };
 }
 
 test('offscreen 不回应不属于它的消息（否则会抢答 SW 的响应）', () => {
-    const listener = loadOffscreen();
+    const { listener } = loadOffscreen();
 
     for (const action of [
         'getAllDetectedUrls',
@@ -56,7 +57,7 @@ test('offscreen 不回应不属于它的消息（否则会抢答 SW 的响应）
 });
 
 test('offscreen 仍然正常处理自己的消息', () => {
-    const listener = loadOffscreen();
+    const { listener } = loadOffscreen();
 
     let replied = null;
     let returned = listener({ action: 'beginProxyTask', taskId: 't1' }, { id: 'test-ext' }, (p) => { replied = p; });
@@ -73,3 +74,31 @@ test('offscreen 仍然正常处理自己的消息', () => {
     assert.equal(returned, true);
     assert.deepEqual(replied, { success: true });
 });
+
+test('AES-128 解密：与 Node webcrypto 的加密结果互通', async () => {
+    const { api } = loadOffscreen();
+    const nodeCrypto = require('node:crypto');
+
+    const key = nodeCrypto.randomBytes(16);
+    const iv = nodeCrypto.randomBytes(16);
+    const plain = Buffer.from('hello-hls-segment-payload-'.repeat(4));
+
+    const cipher = nodeCrypto.createCipheriv('aes-128-cbc', key, iv);
+    const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+
+    const decrypted = await api.decryptBytes(
+        new Uint8Array(encrypted),
+        key.toString('base64'),
+        iv.toString('hex')
+    );
+
+    assert.deepEqual(Buffer.from(decrypted), plain);
+});
+
+test('AES-128 解密：密钥长度不对要明确报错', async () => {
+    const { api } = loadOffscreen();
+    await assert.rejects(
+        () => api.decryptBytes(new Uint8Array(16), Buffer.from('short').toString('base64'), '00'.repeat(16)),
+        /密钥长度异常/
+    );
+});;

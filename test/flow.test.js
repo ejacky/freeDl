@@ -64,7 +64,7 @@ test('master playlist：取变体后再解析分片', async () => {
 
     const start = h.offscreen.messages.find((m) => m.action === 'startStreamDownload');
     assert.ok(start, '应当启动 offscreen 下载');
-    assert.deepEqual(start.segments, [
+    assert.deepEqual(start.segments.map((s) => s.url || s), [
         'https://cdn.example.com/hls/high/seg0.ts',
         'https://cdn.example.com/hls/high/seg1.ts'
     ]);
@@ -109,7 +109,7 @@ test('代理路径：分片走 content script（base64），在 offscreen 组装
         .filter((m) => m.action === 'appendProxyChunks')
         .flatMap((m) => m.chunks);
     assert.equal(appended.length, 2);
-    assert.equal(Buffer.from(appended[0], 'base64').toString(), 'bytes-of-https://cdn.example.com/v/seg0.ts');
+    assert.equal(Buffer.from(appended[0].base64, 'base64').toString(), 'bytes-of-https://cdn.example.com/v/seg0.ts');
 });
 
 test('取消：被取消的任务不会保存，队列里的下一个自动开始', async () => {
@@ -244,6 +244,13 @@ test('SW 回收后的孤儿任务记为 interrupted，不写成失败', async ()
 
     const hist = h.localData.downloadHistory || {};
     assert.equal(hist[VIDEO_KEY].outcome, 'interrupted');
+});
+
+test('isM3u8Url：覆盖参数形式与无扩展名的播放列表', () => {
+    const h = createHarness();
+    assert.equal(h.bg.isM3u8Url('https://gw-yvpub.yahoo.co.jp/v1/hls/x/video.m3u8?bw=771&token=a'), true);
+    assert.equal(h.bg.isM3u8Url('https://cdn.example.com/play?format=m3u8'), true);
+    assert.equal(h.bg.isM3u8Url('https://cdn.example.com/api/v1/stream'), false);
 });
 
 test('整页导航不再清空检测结果，只重置播放活动', async () => {

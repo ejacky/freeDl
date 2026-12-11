@@ -318,30 +318,87 @@ async function downloadM3U8Video(m3u8Url, videoName, tabId) {
     sendQueueUpdate();
 }
 
-async function startActualDownload(task) {
-    const { url, videoName, tabId } = task;
+// ========== Playlist Fetch ==========
+const PLAYLIST_TIMEOUT_MS = 30000;
+
+function withTimeout(promise, ms, label = '操作') {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}超时`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// 用内容判断，而不是用解析结果的形状判断：master playlist 解析不出片段
+function isMasterPlaylist(content) {
+    return /^\s*#EXT-X-STREAM-INF:/m.test(content);
+}
+
+// 直连（带 cookie）→ content script 代理（带页面 Referer）。两条都失败时把原因一起抛出
+async function fetchPlaylistText(url, tabId) {
+    const errors = [];
 
     try {
         const response = await fetch(url, {
             method: 'GET',
-            signal: AbortSignal.timeout(30000),
-            credentials: 'omit',
-            cache: 'no-cache'
+            credentials: 'include',
+            cache: 'no-cache',
+            signal: AbortSignal.timeout(PLAYLIST_TIMEOUT_MS)
         });
-
         if (!response.ok) {
-            throw new Error(`M3U8 文件访问受限 (HTTP ${response.status})`);
+            errors.push(`直连 HTTP ${response.status}`);
+        } else {
+            const text = await response.text();
+            if (/^\s*#EXTM3U/.test(text)) return { text, viaProxy: false };
+            errors.push('直连 返回的不是 m3u8');
+        }
+    } catch (e) {
+        errors.push(`直连 ${e.message}`);
+    }
+
+    if (tabId) {
+        try {
+            const res = await withTimeout(
+                chrome.tabs.sendMessage(tabId, { action: 'fetchM3U8', url }),
+                PLAYLIST_TIMEOUT_MS,
+                '代理请求'
+            );
+            if (res?.success) return { text: res.text, viaProxy: true };
+            errors.push(`代理 ${res?.error || '无响应'}`);
+        } catch (e) {
+            errors.push(`代理 ${e.message}`);
+        }
+    }
+
+    throw new Error(`获取播放列表失败（${errors.join('；')}）`);
+}
+
+async function startActualDownload(task) {
+    const { url, videoName, tabId } = task;
+
+    try {
+        let playlistUrl = url;
+        let fetched = await fetchPlaylistText(url, tabId);
+
+        // master playlist：先取最高码率的子播放列表，再解析分片
+        if (isMasterPlaylist(fetched.text)) {
+            const bestVariantUrl = resolveMasterPlaylist(fetched.text, url);
+            if (!bestVariantUrl) throw new Error('主播放列表中没有可用的码率');
+            fetched = await fetchPlaylistText(bestVariantUrl, tabId);
+            playlistUrl = bestVariantUrl;
         }
 
-        const m3u8Content = await response.text();
-        const segmentUrls = parseM3U8(m3u8Content, url);
-
-        if (segmentUrls.length === 0) {
+        const segments = parseM3U8(fetched.text, playlistUrl);
+        if (segments.length === 0) {
             throw new Error('M3U8 文件中未找到有效的视频片段');
         }
 
         const filename = `${videoName}.mp4`;
-        await downloadViaOffscreen(segmentUrls, filename, task);
+        if (fetched.viaProxy && tabId) {
+            await downloadViaContentScript(tabId, segments, filename, task);
+        } else {
+            await downloadViaOffscreen(segments.map(s => s.url), filename, task);
+        }
 
     } catch (error) {
         if (error.name === 'AbortError' || error.message?.includes('cancelled')) {
@@ -378,11 +435,95 @@ async function cancelDownload(taskId) {
         return;
     }
 
-    // 活跃任务：通知 offscreen 取消
+    // 活跃任务：从队列中移除（content script 代理会在循环中检测到并停止）
+    downloadQueue = downloadQueue.filter(t => t.taskId !== taskId);
+    sendQueueUpdate();
+
+    // 尝试通知 offscreen 取消（兼容旧路径）
     try {
         await chrome.runtime.sendMessage({ action: 'cancelStreamDownload' });
     } catch {}
-    sendQueueUpdate();
+}
+
+function resolveMasterPlaylist(content, baseUrl) {
+    const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
+    const variants = [];
+    let lastStreamInfo = null;
+
+    for (const line of lines) {
+        if (line.startsWith('#EXT-X-STREAM-INF:')) {
+            lastStreamInfo = line;
+        } else if (!line.startsWith('#') && lastStreamInfo) {
+            const bandwidthMatch = lastStreamInfo.match(/BANDWIDTH=(\d+)/);
+            const variantUrl = resolveUrl(line, baseUrl);
+            if (variantUrl) {
+                variants.push({
+                    url: variantUrl,
+                    bandwidth: bandwidthMatch ? parseInt(bandwidthMatch[1], 10) : 0
+                });
+            }
+            lastStreamInfo = null;
+        }
+    }
+
+    if (variants.length === 0) return null;
+    variants.sort((a, b) => b.bandwidth - a.bandwidth);
+    return variants[0].url;
+}
+
+async function downloadViaContentScript(tabId, segments, filename, task) {
+    const BATCH_SIZE = 3;
+    const chunks = [];
+    let lastReportedPct = -1;
+
+    for (let i = 0; i < segments.length; i += BATCH_SIZE) {
+        // 检查是否被取消
+        if (!downloadQueue.some(t => t.taskId === task.taskId)) {
+            throw new DOMException('Cancelled', 'AbortError');
+        }
+
+        const batch = segments.slice(i, i + BATCH_SIZE);
+        const promises = batch.map(seg =>
+            chrome.tabs.sendMessage(tabId, { action: 'fetchSegment', url: seg.url })
+                .then(res => {
+                    if (!res.success) throw new Error(res.error);
+                    return new Uint8Array(res.buffer);
+                })
+        );
+        const results = await Promise.allSettled(promises);
+
+        for (const result of results) {
+            if (result.status !== 'fulfilled' || !result.value) continue;
+            chunks.push(result.value);
+        }
+
+        const pct = Math.round(Math.min(100, (i + batch.length) / segments.length * 100));
+        if (pct !== lastReportedPct) {
+            lastReportedPct = pct;
+            task.percentage = pct;
+            sendQueueUpdate();
+            if (progressPort) {
+                progressPort.postMessage({
+                    type: 'progress',
+                    taskId: task.taskId,
+                    percentage: pct,
+                    message: `下载中... ${pct}%`
+                });
+            }
+        }
+    }
+
+    const finalBlob = new Blob(chunks, { type: 'video/mp4' });
+    const blobUrl = URL.createObjectURL(finalBlob);
+
+    await chrome.downloads.download({
+        url: blobUrl,
+        filename,
+        saveAs: false,
+        conflictAction: 'uniquify'
+    });
+
+    URL.revokeObjectURL(blobUrl);
 }
 
 async function downloadViaOffscreen(segmentUrls, filename, task) {
@@ -456,63 +597,56 @@ async function downloadViaOffscreen(segmentUrls, filename, task) {
     }
 }
 
+// 交给 WHATWG 解析器：协议相对（//host/x）、大写 scheme、../ 归一化都由它负责
+function resolveUrl(url, baseUrl) {
+    if (!url || typeof url !== 'string') return null;
+    try {
+        return new URL(url.trim(), baseUrl).href;
+    } catch {
+        return null;
+    }
+}
+
 // ========== M3U8 Parser ==========
 function parseM3U8(content, baseUrl) {
     const lines = content.split('\n');
     const segments = [];
-    let basePath = baseUrl.substring(0, baseUrl.lastIndexOf('/') + 1);
-    let baseOrigin = '';
-    try {
-        baseOrigin = new URL(baseUrl).origin;
-    } catch {
-        warn('Invalid base URL:', baseUrl);
+
+    // 加密流与 BYTERANGE 都还没实现：宁可明确报错，也不产出打不开的文件
+    if (/#EXT-X-KEY:[^\n]*METHOD=(?!NONE)/i.test(content)) {
+        throw new Error('该视频为加密流（EXT-X-KEY），暂不支持');
+    }
+    if (/#EXT-X-BYTERANGE:/i.test(content)) {
+        throw new Error('该清单使用 EXT-X-BYTERANGE 分段，暂不支持');
     }
 
-    let currentSegmentLine = '';
+    // 单趟扫描：EXT-X-MAP 按出现位置入队，多 init 时字节顺序才正确
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
 
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-
-        if (line.startsWith('#EXTINF:')) {
-            currentSegmentLine = line;
-        } else if (line && !line.startsWith('#') && currentSegmentLine) {
-            let segmentUrl = line;
-
-            if (!segmentUrl.startsWith('http')) {
-                if (segmentUrl.startsWith('/')) {
-                    segmentUrl = baseOrigin + segmentUrl;
-                } else if (segmentUrl.startsWith('../')) {
-                    const levels = (segmentUrl.match(/\.\.\//g) || []).length;
-                    let path = basePath;
-                    for (let l = 0; l < levels; l++) {
-                        path = path.replace(/[^\/]*\/$/, '');
-                    }
-                    segmentUrl = path + segmentUrl.replace(/\.\.\//g, '');
-                } else {
-                    segmentUrl = basePath + segmentUrl;
-                }
+        if (line.startsWith('#EXT-X-MAP:')) {
+            const mapMatch = line.match(/URI=["']?([^"'\s,]+)["']?/i);
+            if (mapMatch) {
+                const initUrl = resolveUrl(mapMatch[1], baseUrl);
+                if (initUrl) segments.push({ url: initUrl, isInit: true });
             }
-
-            try {
-                new URL(segmentUrl);
-                segments.push(segmentUrl);
-            } catch {
-                warn('Invalid segment URL:', segmentUrl);
-            }
-            currentSegmentLine = '';
+            continue;
         }
+        if (line.startsWith('#')) continue;
+
+        // 分片行。master playlist 的变体行也长这样，调用方会先用 isMasterPlaylist 拦掉
+        const segUrl = resolveUrl(line, baseUrl);
+        if (segUrl) segments.push({ url: segUrl, isInit: false });
     }
 
-    // Fallback: try any non-comment line with .ts
+    // 兜底：清单里没有 #EXTINF 时，接受看起来像分片的行
     if (segments.length === 0) {
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed && !trimmed.startsWith('#') && trimmed.includes('.ts')) {
-                const url = trimmed.startsWith('http') ? trimmed : basePath + trimmed;
-                try {
-                    new URL(url);
-                    segments.push(url);
-                } catch {}
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line && !line.startsWith('#') && /\.(ts|m4s)(\?|$)/i.test(line)) {
+                const segUrl = resolveUrl(line, baseUrl);
+                if (segUrl) segments.push({ url: segUrl, isInit: false });
             }
         }
     }

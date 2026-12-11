@@ -2,17 +2,16 @@
   "manifest_version": 3,
   "name": "FreeDl",
   "version": "1.0.0",
+  "minimum_chrome_version": "116",
   "description": "下载当前网页的在线视频，支持 m3u8 格式",
   "permissions": [
     "activeTab",
     "storage",
-    "scripting",
     "webRequest",
     "downloads",
     "offscreen"
   ],
   "host_permissions": [
-    "http://localhost:*/*",
     "https://*/*",
     "http://*/*"
   ],

@@ -1,5 +1,5 @@
 // background.js - Chrome Extension Service Worker
-const DEBUG = true;
+const DEBUG = false;
 const log = DEBUG ? console.log.bind(console, '[FreeDl]') : () => {};
 const warn = DEBUG ? console.warn.bind(console, '[FreeDl]') : () => {};
 

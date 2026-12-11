@@ -1,30 +1,76 @@
 # Changelog
 
+## [2026-12-11] — 修复：主播放列表、代理下载路径与下载状态机
+
+审计未提交的「防盗链代理」改动后发现三处必挂点，连同状态机回归一起修复。
+
+### 必修缺陷
+
+- **主播放列表必失败**：判定原先依赖「解析结果是否都是 `.m3u8`」，而 `parseM3U8` 对标准 master playlist 返回空数组，
+  `segments.length > 0` 先短路，导致下载 master 必然报「未找到有效的视频片段」。
+  改为按内容判定（`#EXT-X-STREAM-INF`），并抽出 `fetchPlaylistText` 让直连与代理共用。
+- **代理路径必然失败**：`downloadViaContentScript` 在 Service Worker 里调用 `URL.createObjectURL`，
+  而 MV3 SW 不提供该 API —— 分片全部下完后才抛错，流量全废。
+  改为：分片以 base64 经 content script 取回，转发给 offscreen 组装（SW 不再创建 Blob URL）。
+- **offscreen 失败传不回 SW**：失败/取消原先只走 `sendResponse`，而 SW 只监听 `streamDownloadProgress`，
+  因此会一直挂到 30 分钟超时，队列卡死。改为失败也通过消息响应返回，进度消息带 `taskId` 过滤。
+
+### 状态机
+
+- 取消改为标记式（`task.cancelled`）并保留在队列中，由 `finally` 统一推进下一个任务；
+  此前直接删任务导致队列永久停摆，且取消后重下会复活僵尸任务、重复下载
+- `taskId` 唯一化（`url#序号`），同一 URL 不再重复入队
+- 队列持久化到 `storage.session`，SW 被回收时明确提示中断而非静默消失
+- 下载真正落盘后才释放 Blob URL（此前可能截断大文件）
+
+### 解析与容错
+
+- `resolveUrl` 改用 WHATWG `new URL(url, base)`：修复协议相对 `//host`、大写 scheme、`../` 归一化
+- `parseM3U8` 单趟扫描，多个 `EXT-X-MAP` 按出现位置入队
+- `#EXT-X-KEY` 加密流与 `#EXT-X-BYTERANGE` 明确报错，不再静默产出打不开/重复的文件
+- 任一分片失败即中止任务；content script 校验 `r.ok` 与 m3u8 正文，并加 30s 超时
+- 播放列表获取失败时合并直连与代理两条原因，不再统一成「请刷新页面」
+
+### UI
+
+- popup 不再因为校验失败丢弃条目：读不到（CORS/403/超时）的条目标记「受限」仍可下载，交给后台回退链
+- 校验口径改为按内容（`#EXTM3U` + `#EXTINF`/`#EXT-X-STREAM-INF`），不再看文件后缀
+- 文件名清洗补上 `/` 等非法字符；跨标签页下载不再错用当前标签页标题
+- popup 关闭期间发生的失败，重新打开时可见（`storage.session.lastError` + 徽标）
+
+### 工程
+
+- manifest：加 `minimum_chrome_version: 116`（`runtime.getContexts`），移除未使用的 `scripting` 权限与冗余的 `localhost` 主机权限
+- 新增零依赖测试（`node --test`，15 个用例）：解析、主播放列表、分片失败、取消推进队列、代理路径、重复入队
+- `background.js` 的 `DEBUG` 改为 `false`，与文档一致
+
+### 代码量（本次实测）
+
+| 文件 | 行数 |
+|------|------|
+| background.js | 778 |
+| popup.js | 518 |
+| offscreen.js | 265 |
+| content.js | 75 |
+| test/（3 个文件） | 506 |
+
+> 注：2026-02-09 那条记录里的「代码量对比」表格与仓库实际不符，以本表为准。
+
+---
+
 ## [2026-02-09] — 重构：精简代码、统一日志、清理废弃模块
 
 ### 核心变更
-- **background.js** (1450 → 210 行)：删除离线缓存系统、传统 blob 下载路径、`downloadWithResume`/`handleDownloadErrorFallback` 等废弃代码；统一消息处理为 switch；修复 `progressPort` 重复声明；使用 `chrome.storage.session` 持久化 detectedUrls 解决 SW 休眠后数据丢失
-- **popup.js** (727 → 280 行)：删除 `filterCheckbox`/`testStreamBtn` 等死代码；修复 `videoUrlsOrgin` 未定义变量；拆分 `validateM3u8UrlAndGetDuration` 为 `validateM3u8` + `parseDuration`
-- **offscreen.js** (375 → 180 行)：删除 `handleTestConnection` 重复定义、`reportProgress` 死函数、过时注释
-- **content.js** (95 → 39 行)：删除 `MutationObserver`/`autoDetectWithRetry`，改为纯被动响应
+- **background.js**：删除离线缓存系统、传统 blob 下载路径、`downloadWithResume`/`handleDownloadErrorFallback` 等废弃代码；统一消息处理为 switch；修复 `progressPort` 重复声明；使用 `chrome.storage.session` 持久化 detectedUrls 解决 SW 休眠后数据丢失
+- **popup.js**：删除 `filterCheckbox`/`testStreamBtn` 等死代码；修复 `videoUrlsOrgin` 未定义变量；拆分 `validateM3u8UrlAndGetDuration` 为 `validateM3u8` + `parseDuration`
+- **offscreen.js**：删除 `handleTestConnection` 重复定义、`reportProgress` 死函数、过时注释
+- **content.js**：删除 `MutationObserver`/`autoDetectWithRetry`，改为纯被动响应
 - **manifest.json**：移除 `debugger` 权限、`debug.js` content_script 注入、过时的 `web_accessible_resources`
-- **debug.js**：删除（240 行，首行即 `return;` 已废弃）
-- **文档**：9 个 MD 文件合并为 2 个（README.md + CHANGELOG.md），总计从 863 行精简至 ~200 行
+- **debug.js**：删除（首行即 `return;` 已废弃）
+- **文档**：9 个 MD 文件合并为 2 个
 
 ### 统一日志系统
 在所有 JS 文件顶部添加 `DEBUG` 标志，生产环境设为 `false` 一键关闭所有日志输出
-
-### 代码量对比（最终实测）
-
-| 文件 | 重构前 | 重构后 | 精简率 |
-|------|--------|--------|--------|
-| background.js | 1450 | 333 | -77% |
-| popup.js | 727 | 264 | -64% |
-| offscreen.js | 375 | 131 | -65% |
-| content.js | 95 | 31 | -67% |
-| debug.js | 240 | 删除 | -100% |
-| 文档合计 | 863 (9个) | 67 (2个) | -92% |
-| **总计** | **~3750** | **~826** | **-78%** |
 
 ---
 

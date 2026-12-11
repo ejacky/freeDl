@@ -5,8 +5,10 @@ FreeDl 是一款 Chrome Manifest V3 扩展，用于检测并下载网页中的 m
 ## 功能特性
 
 - 🔍 **自动检测** — 通过 webRequest 自动捕获页面中的 m3u8 链接
-- 📥 **流式下载** — 使用 offscreen document 分段下载并合并为 MP4 文件
-- 📊 **实时进度** — 弹窗内显示下载进度、百分比和状态
+- 🎬 **主播放列表** — 遇到 master playlist 自动选取最高码率的子流
+- 🛡️ **防盗链回退** — 扩展直连被拒时，改由 content script 在页面上下文代取（带 cookie 与 Referer）
+- 📥 **流式下载** — offscreen document 分段下载并合并，SW 不持有大块二进制
+- 📊 **实时进度** — 弹窗内显示下载进度、百分比和状态，支持排队与取消
 - 🔗 **多链接支持** — 检测到多条视频链接时可选
 
 ## 安装方法
@@ -17,6 +19,8 @@ FreeDl 是一款 Chrome Manifest V3 扩展，用于检测并下载网页中的 m
 2. 开启右上角的「开发者模式」
 3. 点击「加载已解压的扩展程序」
 4. 选择本项目所在文件夹
+
+> 需要 Chrome 116 及以上（依赖 `chrome.runtime.getContexts`）。
 
 ## 使用方法
 
@@ -31,13 +35,15 @@ FreeDl 是一款 Chrome Manifest V3 扩展，用于检测并下载网页中的 m
 ```
 freeDI/
 ├── manifest.json      # 扩展配置文件（Manifest V3）
-├── background.js      # 后台 Service Worker：URL 检测 + 下载调度
-├── content.js         # 内容脚本：被动响应弹窗查询
+├── background.js      # 后台 Service Worker：URL 检测 + 队列调度
+├── content.js         # 内容脚本：在页面上下文代取播放列表与分片
 ├── popup.html         # 扩展弹窗界面
 ├── popup.js           # 弹窗逻辑：检测、选择、启动下载
 ├── popup.css          # 弹窗样式
 ├── offscreen.html     # Offscreen 文档入口
-├── offscreen.js       # 流式分段下载与合并
+├── offscreen.js       # 分片下载与 Blob 组装
+├── test/              # 零依赖测试（node --test）
+├── package.json       # 仅用于跑测试，无运行时依赖
 ├── icons/             # 扩展图标
 ├── README.md          # 本文件
 └── CHANGELOG.md       # 开发日志
@@ -47,28 +53,54 @@ freeDI/
 
 | 组件 | 角色 |
 |------|------|
-| **background.js** | Service Worker，通过 `webRequest` 监听 m3u8 URL 并存储；接收下载命令后调度 offscreen 下载 |
-| **content.js** | 注入页面的轻量脚本，被弹窗调用以获取 background 中缓存的 URL 列表 |
-| **popup.js** | 弹窗 UI 逻辑：展示视频列表、连接下载进度端口、启动/监控下载 |
-| **offscreen.js** | 在 Offscreen Document 中运行，分段下载 TS 文件并合并为 MP4 Blob |
+| **background.js** | Service Worker：`webRequest` 抓 m3u8 URL 并持久化；维护下载队列、任务状态与取消；解析播放列表并调度下载 |
+| **content.js** | 注入页面的内容脚本：接收 SW 请求，在页面上下文里 `fetch` 播放列表与分片（分片以 base64 回传） |
+| **offscreen.js** | Offscreen Document：分段下载、重试、严格失败判定与 Blob 组装。**唯一创建 Blob URL 的地方**（MV3 SW 不提供 `URL.createObjectURL`） |
+| **popup.js** | 弹窗 UI：展示视频列表、校验可读性、连接进度端口、启动/取消任务 |
+
+### 下载流程
+
+```
+webRequest 捕获 URL → popup 列出 → 点下载
+  → SW 取播放列表（直连 credentials:include → 失败则 content script 代理）
+  → 若是 master playlist，取最高码率子流后重新解析
+  → 分片：直连成功 → offscreen 直接下载；走代理 → content script 取 base64 → offscreen 组装
+  → 落盘（chrome.downloads）→ 确认完成后释放 Blob URL
+```
 
 ## 权限说明
 
 - `activeTab` — 访问当前标签页信息
-- `storage` — 使用 `session` 存储跨 Service Worker 苏醒周期的 URL 数据
-- `scripting` — 注入 content script 到标签页
+- `storage` — 使用 `session` 存储跨 SW 苏醒周期的 URL 与下载队列
 - `webRequest` — 监听 m3u8 网络请求
 - `downloads` — 触发浏览器文件下载
-- `offscreen` — 创建 offscreen document 处理大文件下载
+- `offscreen` — 创建 offscreen document 处理大文件下载与 Blob 组装
 - `host_permissions` — 访问所有网站以获取视频片段
 
 ## 开发指南
 
 ### 修改代码后
+
 在 `chrome://extensions/` 页面点击扩展的「刷新」按钮重新加载。
 
+### 运行测试
+
+```bash
+node --test test/            # 或 npm test
+```
+
+测试在 Node 里用 `chrome` stub 加载 `background.js`，覆盖解析、主播放列表、分片失败、取消推进队列、代理路径与重复入队。
+
 ### 调试日志
-在每个 JS 文件顶部设置 `DEBUG = true` 可开启详细日志（生产环境保持 `false`）。
+
+每个 JS 文件顶部有 `DEBUG` 开关，默认 `false`（生产环境保持关闭）。
+调试时改成 `true`，日志统一带 `[FreeDl]` 前缀。
+
+## 已知限制
+
+- 不支持 `#EXT-X-KEY` 加密流与 `#EXT-X-BYTERANGE` 单片多段清单，遇到会明确报错而不是产出坏文件
+- 输出是 TS 分片直接拼接后命名为 `.mp4`，不含转封装
+- 直播流（无 `#EXT-X-ENDLIST`）只能取到当前窗口
 
 ## 更新日志
 

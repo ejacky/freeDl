@@ -154,15 +154,37 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
 
             if (result.length === 0) {
-                showStatus('未检测到有效的视频链接', 'error');
+                const lastError = await takeLastError();
+                showStatus(lastError
+                    ? `未检测到可用链接，上次下载失败：${lastError.error}`
+                    : '未检测到有效的视频链接', 'error');
                 return;
             }
 
             allItems = result;
             showAllVideos(result);
-            showStatus(`找到 ${result.length} 条视频链接`, 'success');
+
+            const lastError = await takeLastError();
+            if (lastError) {
+                showStatus(`上次下载失败：${lastError.error}`, 'error');
+            } else {
+                showStatus(`找到 ${result.length} 条视频链接`, 'success');
+            }
         } catch (e) {
             showStatus('检测视频失败: ' + e.message, 'error');
+        }
+    }
+
+    // 后台下载失败时写入的最近一次错误（popup 关着也能看到）
+    async function takeLastError() {
+        try {
+            const { lastError } = await chrome.storage.session.get('lastError');
+            if (!lastError) return null;
+            await chrome.storage.session.remove('lastError');
+            const fresh = Date.now() - (lastError.at || 0) < 10 * 60 * 1000;
+            return fresh ? lastError : null;
+        } catch {
+            return null;
         }
     }
 
@@ -172,14 +194,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         const results = [];
         for (const url of unique) {
             const info = await validateM3u8(url);
-            if (info.valid) {
-                results.push({
-                    url,
-                    duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
-                    isMaster: info.isMaster,
-                    variantNames: info.variantNames
-                });
-            }
+            // 能读到内容但不是 HLS → 明确排除；读不到（CORS/403/超时）→ 保留并标记受限，
+            // 交给后台的直连/代理回退链判断，不在这里替它做决定
+            if (info.definitive) continue;
+            results.push({
+                url,
+                duration: info.duration || (info.isMaster ? '主播放列表' : '未知'),
+                isMaster: !!info.isMaster,
+                variantNames: info.variantNames || [],
+                needsProxy: !!info.needsProxy
+            });
         }
 
         // 合并主播放列表与其子流
@@ -200,27 +224,43 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function validateM3u8(url) {
+        let response;
         try {
-            const res = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'follow' });
-            if (!res.ok) return { valid: false };
-            const text = await res.text();
-            if (!text.includes('#EXTM3U')) return { valid: false };
-
-            const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-            const hasSegments = lines.some(l => !l.startsWith('#') && /\.(ts|m4s)(\?|$)/i.test(l));
-            const hasVariants = lines.some(l => l.includes('#EXT-X-STREAM-INF:') || (l.includes('.m3u8') && !l.startsWith('#')));
-            if (!hasSegments && !hasVariants) return { valid: false };
-
-            const isMaster = hasVariants && !hasSegments;
-            const variantNames = isMaster ? lines
-                .filter(l => !l.startsWith('#') && l.includes('.m3u8'))
-                .map(l => l.split('/').pop()) : [];
-
-            const duration = parseDuration(lines);
-            return { valid: true, duration, isMaster, variantNames };
-        } catch {
-            return { valid: false };
+            response = await fetch(url, {
+                method: 'GET',
+                credentials: 'include',
+                redirect: 'follow',
+                signal: AbortSignal.timeout(10000)
+            });
+        } catch (e) {
+            return { valid: false, needsProxy: true, reason: e.message };
         }
+
+        if (!response.ok) {
+            return { valid: false, needsProxy: true, reason: `HTTP ${response.status}` };
+        }
+
+        let text;
+        try {
+            text = await response.text();
+        } catch (e) {
+            return { valid: false, needsProxy: true, reason: e.message };
+        }
+
+        if (!text.includes('#EXTM3U')) return { valid: false, definitive: true };
+
+        // 按内容判断，不看文件后缀：分片可能是 .ts / .m4s / .mp4 / .aac，也可能没有后缀
+        const lines = text.split('\n').map(l => l.trim());
+        const hasVariants = lines.some(l => l.startsWith('#EXT-X-STREAM-INF:'));
+        const hasSegments = lines.some(l => l.startsWith('#EXTINF:'));
+        if (!hasVariants && !hasSegments) return { valid: false, definitive: true };
+
+        const isMaster = hasVariants && !hasSegments;
+        const variantNames = isMaster
+            ? lines.filter(l => !l.startsWith('#') && l.includes('.m3u8')).map(l => l.split('/').pop())
+            : [];
+
+        return { valid: true, duration: parseDuration(lines), isMaster, variantNames };
     }
 
     function parseDuration(lines) {
@@ -296,6 +336,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     <div class="item-meta">
                         ${item.duration !== '未知' ? `<span class="video-duration">时长: ${item.duration}</span>` : ''}
                         <span class="item-status ${item.status}"></span>
+                        ${item.needsProxy ? '<span class="proxy-tag" title="扩展直连被拒，下载时会改走页面上下文">受限</span>' : ''}
                     </div>
                 </div>
                 <div class="item-actions">
@@ -370,7 +411,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         try {
             const tabId = item.tabId || (await getActiveTab()).id;
-            const videoName = await getDefaultVideoName(tabId);
+            const videoName = await getDefaultVideoName(item);
 
             const res = await chrome.runtime.sendMessage({
                 action: 'downloadM3U8',
@@ -417,16 +458,33 @@ document.addEventListener('DOMContentLoaded', async () => {
         return tabs[0];
     }
 
-    async function getDefaultVideoName(tabId) {
-        // 先尝试通过 tabId 查标签页标题
+    async function getDefaultVideoName(item) {
+        // 先尝试用条目自己的标签页标题（多标签页下载时不会串名）
         try {
-            const tab = await chrome.tabs.get(tabId);
-            if (tab?.title?.trim()) return sanitizeFileName(tab.title.trim());
+            const tab = await chrome.tabs.get(item.tabId);
+            const title = tab?.title?.trim();
+            if (title) {
+                const name = sanitizeFileName(title);
+                if (name) return name;
+            }
         } catch {}
+
+        // 拿不到标题（没有 tabs 权限 / 标签页已关）时，用来源域名兜底
+        if (item.pageUrl) {
+            try {
+                const host = new URL(item.pageUrl).hostname;
+                const name = sanitizeFileName(host);
+                if (name) return name;
+            } catch {}
+        }
 
         try {
             const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (tabs[0]?.title?.trim()) return sanitizeFileName(tabs[0].title.trim());
+            const title = tabs[0]?.title?.trim();
+            if (title) {
+                const name = sanitizeFileName(title);
+                if (name) return name;
+            }
         } catch {}
 
         return `video_${Date.now()}`;
@@ -449,5 +507,12 @@ function truncateUrl(url, max) {
 }
 
 function sanitizeFileName(name) {
-    return name.replace(/[\\:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return (name || '')
+        // 控制字符与 Windows/Chrome 非法字符（含路径分隔符，否则会被当成子目录）
+        .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/^[.\s]+/, '')
+        .replace(/[.\s]+$/, '')
+        .slice(0, 120)
+        .trim();
 }

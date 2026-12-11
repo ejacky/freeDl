@@ -452,6 +452,16 @@ body {
     color: #d32f2f;
 }
 
+/* ===== Item Error Line ===== */
+.item-error {
+    font-size: 10px;
+    color: #EF4444;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 /* ===== Item Status ===== */
 .item-status {
     font-size: 10px;

@@ -261,6 +261,19 @@ test('baseStatusFromHistory：无记录=可下载，中断与失败要区分', (
     assert.equal(popup.baseStatusFromHistory({ ok: false, outcome: 'interrupted' }), 'interrupted');
 });
 
+test('validateM3u8：加密流与 BYTERANGE 标记为暂不支持', async () => {
+    const encrypted = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="k.bin"', '#EXTINF:4,', 'a.ts'].join('\n');
+    const p1 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => encrypted }));
+    assert.equal((await p1.validateM3u8('https://cdn.example.com/e.m3u8')).unsupported, true);
+
+    const byterange = ['#EXTM3U', '#EXTINF:4,', '#EXT-X-BYTERANGE:10@0', 'a.m4s'].join('\n');
+    const p2 = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => byterange }));
+    assert.equal((await p2.validateM3u8('https://cdn.example.com/b.m3u8')).unsupported, true);
+
+    const normal = loadPopup(async (url) => ({ ok: true, status: 200, url, text: async () => '#EXTM3U\n#EXTINF:4,\na.ts' }));
+    assert.equal((await normal.validateM3u8('https://cdn.example.com/n.m3u8')).unsupported, false);
+});
+
 test('validateM3u8：master 解析出变体与音轨的绝对地址', async () => {
     const master = [
         '#EXTM3U',

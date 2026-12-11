@@ -1,5 +1,34 @@
 # Changelog
 
+## [2026-12-11] — 区分「已下载 / 下载中 / 可下载 / 失败」等状态
+
+### 现象
+列表只有「下载中 / 排队中」有提示，其余状态不可见；`completed`/`error` 只存在于本次 popup 会话，
+关掉再打开全部回到空白；无法区分「下过」和「没下过」。
+
+### 修复
+- **显式终态**：后台在任务收尾统一发 `taskFinished{outcome ∈ downloaded|failed|cancelled|interrupted}`，
+  popup 不再用「进度 100% / 从队列消失」推断。此前分片下完就发 100%，保存失败会「先绿后红」
+- **保存阶段**：进入 `downloads.download` 前标记 `saving`，此阶段取消被拒绝，
+  不再出现「取消了但文件其实已保存、历史却记成功」的错位
+- **中断与失败分开**：SW 被回收导致的孤儿任务记为 `interrupted`（可重试），不再永久标成「下载失败」
+- **重复入队**：返回 `alreadyQueued`，不再报「下载失败: 已在下载队列中」；去重改用视频 ID 归一化，
+  同一视频换 token 仍视为同一个
+- **历史持久化**：`storage.local` 记录 `{name, filename, at, ok, outcome, live, error, v}`，
+  键用「有 ID → 视频 ID 路径；无 ID 且带 query → 不匹配」，串行写入、200 条 / 90 天裁剪；
+  关 popup、重启浏览器后仍显示「已下载」；footer 提供「清除记录」
+- **暂不支持**：检测期识别加密流与 BYTERANGE，标为「暂不支持」并禁用下载，不再让用户反复重试必然失败的下载
+- **在途可见**：页面切走后正在下载/排队的条目仍以合成行显示，可以继续取消
+- 状态渲染统一由 `resolveStatus` 决定（优先级 unsupported > saving > active > queued > cancelling >
+  interrupted > failed > downloaded > available）；修复切换「显示全部/只看当前」后状态文字丢失的问题
+- 失败/中断在行内显示一行原因（tooltip 全文），按钮变为「重试」
+
+### 测试
+新增 `resolveStatus` 优先级、`statusLabel` 全状态、`nextBaseStatus`、`historyKeyFor`、`baseStatusFromHistory`、
+`alreadyQueued`、成功/失败/中断三类历史写入。合计 41 个用例通过。
+
+---
+
 ## [2026-12-11] — 列表显示视频名称而不是 m3u8 地址
 
 ### 现象

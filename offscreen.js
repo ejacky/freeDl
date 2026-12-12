@@ -10,10 +10,13 @@ const { base64ToBytes } = FreeDlBase64;
 const BATCH_SIZE = 5;
 const SEGMENT_TIMEOUT_MS = 30000;
 const SEGMENT_RETRIES = 3;
+// 暂停/暂停期间靠它重置 SW 的空闲计时（Chrome 109+：offscreen 发出的消息会重置计时器）
+const KEEPALIVE_INTERVAL_MS = 20000;
 
-let currentAbortController = null;
-let currentTaskId = null;
+// 当前流：{ taskId, controller, paused, finished, resumeResolve, completed, total }
+let currentStream = null;
 let proxyBuffer = null; // { taskId, parts: Uint8Array[], size }
+let keepaliveTimer = null;
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.action) {
@@ -22,16 +25,33 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
         case MSG.cancelStreamDownload:
             // 只取消匹配的任务，避免误杀后来者
-            if (message.taskId && currentTaskId && message.taskId !== currentTaskId) {
+            if (message.taskId && currentStream && currentStream.taskId &&
+                message.taskId !== currentStream.taskId) {
                 sendResponse({ success: true, ignored: true });
                 return true;
             }
-            if (currentAbortController) currentAbortController.abort();
+            if (currentStream) {
+                // 暂停中取消：先唤醒暂停等待，再 abort，循环才能走到失败分支
+                currentStream.paused = false;
+                const resume = currentStream.resumeResolve;
+                currentStream.resumeResolve = null;
+                if (resume) resume();
+                currentStream.controller.abort();
+            }
             sendResponse({ success: true });
+            return true;
+
+        case MSG.pauseStreamDownload:
+            pauseStreamDownload(message, sendResponse);
+            return true;
+
+        case MSG.resumeStreamDownload:
+            resumeStreamDownload(message, sendResponse);
             return true;
 
         case MSG.beginProxyTask:
             proxyBuffer = { taskId: message.taskId, parts: [], size: 0 };
+            syncKeepalive();
             sendResponse({ success: true });
             return true;
 
@@ -44,6 +64,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
         case MSG.abortProxyTask:
             if (proxyBuffer && proxyBuffer.taskId === message.taskId) proxyBuffer = null;
+            syncKeepalive();
             sendResponse({ success: true });
             return true;
 
@@ -61,15 +82,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // ========== Stream Download ==========
 function startStreamDownload(message, sendResponse) {
-    if (currentAbortController) {
+    if (currentStream) {
         sendResponse({ success: false, error: '已有下载在进行' });
         return true;
     }
 
     const controller = new AbortController();
-    const taskId = message.taskId || null;
-    currentAbortController = controller;
-    currentTaskId = taskId;
+    const state = {
+        taskId: message.taskId || null,
+        controller,
+        paused: false,
+        finished: false,
+        resumeResolve: null,
+        completed: 0,
+        total: 0
+    };
+    currentStream = state;
+    syncKeepalive();
 
     const respond = (payload) => {
         try {
@@ -77,29 +106,81 @@ function startStreamDownload(message, sendResponse) {
         } catch {}
     };
 
-    downloadToBlob(message.segments, controller.signal, taskId)
-        .then(result => respond({ success: true, result }))
+    downloadToBlob(message.segments, controller.signal, state.taskId, state)
+        .then(result => {
+            state.finished = true;
+            respond({ success: true, result });
+        })
         .catch(err => {
+            state.finished = true;
             if (err.name !== 'AbortError') warn('Stream download failed:', err);
             respond({ success: false, error: err.message });
         })
         .finally(() => {
-            if (currentAbortController === controller) {
-                currentAbortController = null;
-                currentTaskId = null;
-            }
+            if (currentStream === state) currentStream = null;
+            syncKeepalive();
         });
 
     return true;
 }
 
-async function downloadToBlob(segments, abortSignal, taskId) {
+function pauseStreamDownload(message, sendResponse) {
+    const state = currentStream;
+    if (!state || (message.taskId && state.taskId !== message.taskId)) {
+        sendResponse({ success: false, error: '没有进行中的任务' });
+        return;
+    }
+    if (state.finished) {
+        sendResponse({ success: false, error: '任务已结束' });
+        return;
+    }
+    state.paused = true;
+    sendResponse({
+        success: true,
+        paused: true,
+        completed: state.completed || 0,
+        total: state.total || 0
+    });
+}
+
+function resumeStreamDownload(message, sendResponse) {
+    const state = currentStream;
+    if (!state || (message.taskId && state.taskId !== message.taskId)) {
+        sendResponse({ success: false, error: '没有进行中的任务' });
+        return;
+    }
+    if (state.finished) {
+        sendResponse({ success: false, error: '任务已结束' });
+        return;
+    }
+    if (!state.paused) {
+        sendResponse({ success: false, error: '任务未暂停' });
+        return;
+    }
+    state.paused = false;
+    const resume = state.resumeResolve;
+    state.resumeResolve = null;
+    if (resume) resume();
+    sendResponse({ success: true });
+}
+
+// 暂停在批次边界生效：正在飞的一批先跑完，不丢半批数据
+async function waitIfPaused(state) {
+    if (!state || !state.paused) return;
+    await new Promise(resolve => {
+        state.resumeResolve = resolve;
+    });
+    if (state.controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+}
+
+async function downloadToBlob(segments, abortSignal, taskId, state) {
     if (!Array.isArray(segments) || segments.length === 0) {
         throw new Error('没有可下载的分片');
     }
 
     // 兼容旧的纯 URL 数组
     const list = segments.map(s => (typeof s === 'string' ? { url: s } : s));
+    state.total = list.length;
 
     log('Starting stream download:', list.length, 'segments');
 
@@ -110,6 +191,7 @@ async function downloadToBlob(segments, abortSignal, taskId) {
 
     for (let i = 0; i < list.length; i += BATCH_SIZE) {
         if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await waitIfPaused(state);
 
         const batch = list.slice(i, i + BATCH_SIZE);
         const results = await Promise.allSettled(
@@ -124,6 +206,7 @@ async function downloadToBlob(segments, abortSignal, taskId) {
                 parts.push(result.value);
                 totalBytes += result.value.size;
                 completed++;
+                state.completed = completed;
                 const pct = Math.min(99, Math.round(completed / list.length * 100));
                 if (pct !== lastPct) {
                     lastPct = pct;
@@ -149,6 +232,8 @@ async function downloadToBlob(segments, abortSignal, taskId) {
             throw new Error(`分片 ${failures[0].index + 1}/${list.length} 下载失败：${failures[0].error}`);
         }
     }
+
+    state.completed = list.length;
 
     const blob = new Blob(parts, { type: 'video/mp4' });
     const finalBlobUrl = URL.createObjectURL(blob);
@@ -274,6 +359,7 @@ function finishProxyTask(message, sendResponse) {
 
     const { parts, size } = proxyBuffer;
     proxyBuffer = null;
+    syncKeepalive();
 
     if (size === 0) {
         sendResponse({ success: false, error: '没有收到任何分片数据' });
@@ -284,6 +370,26 @@ function finishProxyTask(message, sendResponse) {
     const blobUrl = URL.createObjectURL(blob);
     sendResponse({ success: true, blobUrl, size: blob.size });
     return true;
+}
+
+// ========== Keepalive ==========
+// 暂停期间没有分片请求，SW 会在 30s 空闲后被回收；由 offscreen 定期发消息重置计时。
+// 只在 offscreen 持有任务时运行，任务清空即停。
+function sendKeepalive() {
+    try {
+        chrome.runtime.sendMessage({ action: MSG.keepalive }).catch(() => {});
+    } catch {}
+}
+
+function syncKeepalive() {
+    const needed = !!currentStream || !!proxyBuffer;
+    if (needed && !keepaliveTimer) {
+        keepaliveTimer = setInterval(sendKeepalive, KEEPALIVE_INTERVAL_MS);
+        sendKeepalive();
+    } else if (!needed && keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+    }
 }
 
 // ========== Helpers ==========
@@ -310,7 +416,7 @@ function handleCleanupBlobUrls(blobUrls) {
 window.addEventListener('error', (event) => {
     sendProgress({
         type: 'error',
-        taskId: currentTaskId,
+        taskId: currentStream && currentStream.taskId,
         error: event.error?.message || 'Unknown offscreen error'
     });
 });

@@ -16,6 +16,13 @@ const MEDIA = [
     'seg1.ts'
 ].join('\n');
 
+// 5 个分片 → 代理路径会分成 2 批（批大小 3），用来测「批次边界暂停」
+const LONG_MEDIA = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:4',
+    ...Array.from({ length: 5 }, (_, i) => [`#EXTINF:4.0,`, `seg${i}.ts`]).flat()
+].join('\n');
+
 const MASTER = [
     '#EXTM3U',
     '#EXT-X-STREAM-INF:BANDWIDTH=800000',
@@ -151,6 +158,190 @@ test('取消：被取消的任务不会保存，队列里的下一个自动开�
     assert.equal(queue[0].taskId, t2.taskId);
     assert.equal(queue[0].status, 'active', '下一个任务应自动开始');
     assert.equal(h.downloads.calls.length, 0, '取消的任务不应产生文件');
+
+    if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
+});
+
+test('直连：暂停不写历史、不推进队列，继续后完成', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'pausable';
+
+    const started = await h.bg.downloadM3U8Video('https://cdn.example.com/v/index.m3u8', 'video', 7);
+    for (let i = 0; i < 40 && !h.offscreen.pending; i++) await h.settle(1);
+    assert.ok(h.offscreen.pending, '应已开始 offscreen 下载');
+
+    const paused = await h.emitMessage({ action: 'pauseDownload', taskId: started.taskId });
+    assert.equal(paused.success, true);
+
+    let queue = h.bg.getQueue();
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].status, 'paused');
+    assert.equal(queue[0].percentage, 50, '暂停时用 offscreen 的 completed/total 回填百分比');
+    assert.equal(h.downloads.calls.length, 0);
+    assert.equal(Object.keys(h.localData.history || {}).length, 0, '暂停不应写历史');
+
+    // 暂停中也算「已在队列」
+    const dup = await h.emitMessage({
+        action: 'downloadM3U8',
+        m3u8Url: 'https://cdn.example.com/v/index.m3u8?token=x',
+        videoName: 'video',
+        tabId: 7
+    });
+    assert.equal(dup.alreadyQueued, true);
+
+    const resumed = await h.emitMessage({ action: 'resumeDownload', taskId: started.taskId });
+    assert.equal(resumed.success, true);
+    await h.settle(15);
+
+    queue = h.bg.getQueue();
+    assert.equal(queue.length, 0);
+    assert.equal(h.downloads.calls.length, 1);
+    assert.equal(h.downloads.calls[0].url, 'blob:fake');
+});
+
+test('直连：暂停中取消，不产生文件，下一个任务自动开始', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'pausable';
+
+    const first = await h.bg.downloadM3U8Video('https://cdn.example.com/v/a.m3u8', 'a', 7);
+    for (let i = 0; i < 40 && !h.offscreen.pending; i++) await h.settle(1);
+    await h.emitMessage({ action: 'pauseDownload', taskId: first.taskId });
+
+    const second = await h.bg.downloadM3U8Video('https://cdn.example.com/v/b.m3u8', 'b', 7);
+    let queue = h.bg.getQueue();
+    assert.equal(queue.length, 2);
+    assert.equal(queue[1].status, 'queued');
+
+    const cancelled = await h.emitMessage({ action: 'cancelDownload', taskId: first.taskId });
+    assert.equal(cancelled.success, true);
+    await h.settle(20);
+
+    queue = h.bg.getQueue();
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].taskId, second.taskId);
+    assert.equal(queue[0].status, 'active');
+    assert.equal(h.downloads.calls.length, 0);
+});
+
+test('代理：批次边界暂停，继续后完成', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.fetchHandler = () => { throw new Error('blocked by hotlink protection'); };
+    h.chrome.tabs.handlers.fetchM3U8 = () => ({ success: true, text: LONG_MEDIA });
+
+    let releaseSegments;
+    const segmentGate = new Promise((resolve) => { releaseSegments = resolve; });
+    let segmentCalls = 0;
+    h.chrome.tabs.handlers.fetchSegment = async () => {
+        segmentCalls++;
+        await segmentGate;
+        return { success: true, base64: Buffer.from('x').toString('base64') };
+    };
+
+    const started = await h.bg.downloadM3U8Video('https://cdn.example.com/v/index.m3u8', 'video', 7);
+    for (let i = 0; i < 60 && segmentCalls === 0; i++) await h.settle(1);
+    assert.ok(segmentCalls > 0, '代理路径应已开始取分片');
+
+    const paused = await h.emitMessage({ action: 'pauseDownload', taskId: started.taskId });
+    assert.equal(paused.success, true);
+    assert.equal(h.bg.getQueue()[0].status, 'paused');
+
+    // 放行第一批；循环在第二批之前停在暂停点
+    releaseSegments();
+    await h.settle(15);
+    assert.equal(h.bg.getQueue()[0].status, 'paused');
+    assert.equal(h.downloads.calls.length, 0);
+
+    const resumed = await h.emitMessage({ action: 'resumeDownload', taskId: started.taskId });
+    assert.equal(resumed.success, true);
+    await h.settle(20);
+
+    assert.equal(h.bg.getQueue().length, 0);
+    assert.equal(h.downloads.calls.length, 1);
+    assert.equal(h.downloads.calls[0].url, 'blob:proxy');
+});
+
+test('暂停超时：记为 interrupted 并清空队列', async () => {
+    const h = createHarness();
+    await h.ready;
+    h.bg.setPauseMaxMs(30);
+    h.fetchHandler = () => playlistResponse(MEDIA);
+    h.offscreen.mode = 'pausable';
+
+    const started = await h.bg.downloadM3U8Video('https://cdn.example.com/v/index.m3u8', 'video', 7);
+    for (let i = 0; i < 40 && !h.offscreen.pending; i++) await h.settle(1);
+    const paused = await h.emitMessage({ action: 'pauseDownload', taskId: started.taskId });
+    assert.equal(paused.success, true);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await h.settle(15);
+
+    assert.equal(h.bg.getQueue().length, 0);
+    const entry = Object.values(h.localData.history || {})[0];
+    assert.ok(entry, '应写入中断历史');
+    assert.equal(entry.outcome, 'interrupted');
+    assert.match(entry.error, /暂停超过/);
+    assert.equal(h.downloads.calls.length, 0);
+});
+
+test('SW 回收后暂停任务记为 interrupted（不是失败）', async () => {
+    const url = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
+    const key = 'https://video.twimg.com/amplify_video/2130630582094995456/';
+    const h = createHarness({
+        sessionData: {
+            queue: [{ taskId: 't1', url, status: 'paused', percentage: 40, videoName: 'a', tabId: 7 }]
+        }
+    });
+    await h.ready;
+    await h.settle(5);
+
+    const entry = (h.localData.history || {})[key];
+    assert.ok(entry, '暂停孤儿也要留中断记录');
+    assert.equal(entry.outcome, 'interrupted');
+    assert.match(entry.error, /暂停期间后台被回收/);
+});
+
+test('checkDownloadStatus：先等队列恢复完成，再返回（SW 刚醒不暴露半恢复状态）', async () => {
+    const url = 'https://video.twimg.com/amplify_video/2130630582094995456/pl/avc1/640x360/x.m3u8';
+    const key = 'https://video.twimg.com/amplify_video/2130630582094995456/';
+    const h = createHarness({
+        sessionData: {
+            queue: [{ taskId: 't1', url, status: 'paused', percentage: 40, videoName: 'a', tabId: 7 }]
+        }
+    });
+
+    // 不等 h.ready：模拟 SW 刚醒就收到 popup 的状态查询
+    const res = await h.emitMessage({ action: 'checkDownloadStatus' });
+    assert.deepEqual(res.queue, [], '恢复后的队列应为空');
+    assert.equal(h.localData.history[key].outcome, 'interrupted');
+});
+
+test('队列快照带阶段：取播放列表时 preparing，开始传输后 downloading', async () => {
+    const h = createHarness();
+    await h.ready;
+
+    let releasePlaylist;
+    h.fetchHandler = () => new Promise((resolve) => {
+        releasePlaylist = () => resolve(playlistResponse(MEDIA));
+    });
+    h.offscreen.mode = 'hang';
+
+    await h.bg.downloadM3U8Video('https://cdn.example.com/v/index.m3u8', 'video', 7);
+    await h.settle(3);
+
+    let res = await h.emitMessage({ action: 'checkDownloadStatus' });
+    assert.equal(res.queue[0].status, 'active');
+    assert.equal(res.queue[0].phase, 'preparing');
+
+    releasePlaylist();
+    await h.settle(10);
+
+    res = await h.emitMessage({ action: 'checkDownloadStatus' });
+    assert.equal(res.queue[0].phase, 'downloading');
 
     if (h.offscreen.pending) h.offscreen.pending({ success: false, error: 'test cleanup' });
 });

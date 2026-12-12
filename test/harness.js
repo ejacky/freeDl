@@ -102,7 +102,7 @@ function createHarness(options = {}) {
             switch (msg.action) {
                 case 'startStreamDownload':
                     if (offscreen.mode === 'fail') return { success: false, error: '分片 2/3 下载失败：HTTP 403' };
-                    if (offscreen.mode === 'hang') {
+                    if (offscreen.mode === 'hang' || offscreen.mode === 'pausable') {
                         return new Promise((resolve) => { offscreen.pending = resolve; });
                     }
                     emitMessage({
@@ -136,6 +136,17 @@ function createHarness(options = {}) {
                     if (resolve) resolve({ success: false, error: '已取消' });
                     return { success: true };
                 }
+                case 'pauseStreamDownload':
+                    if (!offscreen.pending) return { success: false, error: '任务已结束' };
+                    return { success: true, paused: true, completed: 1, total: 2 };
+                case 'resumeStreamDownload': {
+                    const resolve = offscreen.pending;
+                    offscreen.pending = null;
+                    if (resolve) resolve({ success: true, result: { totalSize: 3000, finalBlobUrl: 'blob:fake' } });
+                    return { success: true };
+                }
+                case 'keepalive':
+                    return { success: true };
                 case 'cleanupBlobUrls':
                     return { success: true };
                 default:
@@ -229,6 +240,9 @@ function createHarness(options = {}) {
     parseKeyLine,
     resolveMasterPlaylist,
     fetchPlaylistText,
+    pauseDownload,
+    resumeDownload,
+    setPauseMaxMs: (ms) => { PAUSE_MAX_MS = ms; },
     getQueue: () => downloadQueue.slice(),
     setQueue: (q) => { downloadQueue = q; },
     getDetected: () => Object.fromEntries([...detectedUrls].map(([k, v]) => [k, [...v.keys()]])),

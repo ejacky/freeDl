@@ -208,10 +208,12 @@ test('resolveStatus：队列与终态的优先级', () => {
     const q = new Map([
         ['k1', { status: 'active' }],
         ['k2', { status: 'saving' }],
-        ['k3', { status: 'queued' }]
+        ['k3', { status: 'queued' }],
+        ['k4', { status: 'paused' }]
     ]);
     assert.equal(popup.resolveStatus({ mediaKey: 'k2', baseStatus: 'downloaded' }, q), 'saving');
     assert.equal(popup.resolveStatus({ mediaKey: 'k1', baseStatus: 'downloaded' }, q), 'active');
+    assert.equal(popup.resolveStatus({ mediaKey: 'k4', baseStatus: 'downloaded' }, q), 'paused');
     assert.equal(popup.resolveStatus({ mediaKey: 'k3', baseStatus: 'available' }, q), 'queued');
     assert.equal(popup.resolveStatus({ mediaKey: 'k9', baseStatus: 'downloaded' }, q), 'downloaded');
     assert.equal(popup.resolveStatus({ mediaKey: 'k9', baseStatus: 'failed' }, q), 'failed');
@@ -232,8 +234,21 @@ test('statusLabel：每个状态都有文案，排队取真实位置', () => {
     assert.equal(popup.statusLabel({ status: 'unsupported' }, queue), '暂不支持');
     assert.equal(popup.statusLabel({ status: 'saving' }, queue), '正在保存…');
     assert.equal(popup.statusLabel({ status: 'active', percentage: 42 }, queue), '下载中 42%');
+    assert.equal(popup.statusLabel({ status: 'active', phase: 'preparing', percentage: 0 }, queue), '准备中…');
+    assert.equal(popup.statusLabel({ status: 'paused', percentage: 42 }, queue), '已暂停 42%');
+    assert.equal(popup.statusLabel({ status: 'available', sessionCancelled: true }, queue), '已取消');
     assert.equal(popup.statusLabel({ status: 'queued', mediaKey: 'b' }, queue), '排队中 #2');
     assert.equal(popup.statusLabel({ status: 'queued', mediaKey: 'zzz' }, queue), '排队中');
+});
+
+test('isInFlightStatus：暂停中的任务仍算在途（不能被当成可重新下载）', () => {
+    const popup = loadPopup();
+    assert.equal(popup.isInFlightStatus('active'), true);
+    assert.equal(popup.isInFlightStatus('paused'), true);
+    assert.equal(popup.isInFlightStatus('queued'), true);
+    assert.equal(popup.isInFlightStatus('saving'), true);
+    assert.equal(popup.isInFlightStatus('failed'), false);
+    assert.equal(popup.isInFlightStatus('downloaded'), false);
 });
 
 test('nextBaseStatus：取消不改状态，重试成功覆盖失败', () => {

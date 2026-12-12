@@ -10,11 +10,15 @@
         downloadM3U8: 'downloadM3U8',               // { m3u8Url, videoName, tabId } → { success, taskId?, alreadyQueued?, error? }
         checkDownloadStatus: 'checkDownloadStatus', // → { isDownloading, queue }
         cancelDownload: 'cancelDownload',           // { taskId } → { success, error? }
+        pauseDownload: 'pauseDownload',             // { taskId } → { success, error? }
+        resumeDownload: 'resumeDownload',           // { taskId } → { success, error? }
         clearHistory: 'clearHistory',               // → { success }（必须由 SW 清，否则它的内存缓存会把旧记录写回来）
 
         // ---- Service Worker → offscreen ----
         startStreamDownload: 'startStreamDownload', // { taskId, segments: [{ url, keyBase64?, ivHex? }], filename } → { success, result|error }
         cancelStreamDownload: 'cancelStreamDownload',
+        pauseStreamDownload: 'pauseStreamDownload',   // { taskId } → { success, paused?, completed?, total?, error? }
+        resumeStreamDownload: 'resumeStreamDownload', // { taskId } → { success, error? }
         beginProxyTask: 'beginProxyTask',
         appendProxyChunks: 'appendProxyChunks',     // { taskId, chunks: [{ base64, keyBase64?, ivHex? }] }
         finishProxyTask: 'finishProxyTask',
@@ -23,6 +27,7 @@
 
         // ---- offscreen → Service Worker（广播）----
         streamDownloadProgress: 'streamDownloadProgress', // { data: { type, taskId, percentage, … } }
+        keepalive: 'keepalive',                           // 无载荷；暂停期间重置 SW 空闲计时
 
         // ---- Service Worker → content script（页面上下文）----
         fetchM3U8: 'fetchM3U8',     // { url } → { success, text|error }

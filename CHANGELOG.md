@@ -1,5 +1,58 @@
 # Changelog
 
+## [2026-12-12] — 修复暂停任务的「幽灵态」+ 明确开始/暂停/取消规则（v1.4.0）
+
+### 现象
+暂停后刷新视频页面（或后台进程被回收），popup 仍显示「已暂停」；点继续提示
+「任务已中断或不存在」，且行内**没有重新下载入口**。
+
+### 根因
+- 端口重连时 `checkDownloadStatus` 只应用非空队列；SW 恢复后把清空的队列忽略了，
+  popup 一直抱着 paused 的旧快照，`resolveStatus` 把历史里的 interrupted 盖住。
+- `checkDownloadStatus` 不等 `queueReady`；`restoreQueue` 写中断历史是异步链；
+  队列快照还可能早于 `allItems` 建好就被丢掉。
+
+### 修复
+- popup 新增 `refreshQueueState`：**空/非空队列都应用**；端口重连、暂停/继续/取消
+  失败后都重新同步；`detectVideo` 渲染完成后补应用最新快照。
+- `checkDownloadStatus` 等 `queueReady`；`restoreQueue` 等中断历史落盘后再清队列。
+- 失败/中断行增加行内「重新下载」入口；错误文案改为「该下载已不在队列（后台可能被回收），可重新下载」。
+- 产品规则：准备阶段暂停按钮禁用（状态显示「准备中…」）；暂停中取消需二次确认；
+  取消后本会话显示「已取消」；有暂停任务占位时开始新下载会提示；暂停行 tooltip 标注 20 分钟上限。
+
+### 测试
+新增 7 个用例（dom 重连/空队列/重试入口/准备阶段/取消确认/占位提示、flow 的
+`checkDownloadStatus` 门控与 `phase` 快照），合计 **112** 个用例，`npm test`（含 `tsc --noEmit`）全绿。
+
+---
+
+## [2026-12-12] — 下载暂停 / 继续
+
+### 背景
+下载只能等完或取消，想在带宽/时间之间让路时没有中间选项。
+
+### 实现
+- 每行新增「⏸ 暂停 / ▶ 继续」按钮；active 时暂停、paused 时继续；⏹ 取消对 paused 同样可用。
+- 任务状态新增 `paused`：暂停不写历史、不推进队列；继续成功后照常写 `downloaded`，超时/回收写 `interrupted`。
+- 暂停在**批次边界**生效（直连 5 片/批、代理 3 片/批），不 abort 在飞请求，避免丢半批数据。
+- 直连：offscreen 的下载循环在每批前等待 resume；resume 只解除暂停，完成仍由原先的 start 流程收尾。
+- 代理：SW 的批循环等待暂停 promise；resume 唤醒，取消/中断唤醒后按对应状态收尾。
+- 保活：offscreen 持有任务期间每 20s 发一次 keepalive（Chrome 109+ 起会重置 SW 空闲计时）；暂停超过 20 分钟自动中断。
+- SW 被回收后，`restoreQueue` 把 paused 也当孤儿记 interrupted（文案区分「暂停期间后台被回收」）；
+  浏览器重启则随 `storage.session` 清空（与排队任务一致）。
+- popup 进度区显示「已暂停 · N%」；暂停/继续失败时用 `showStatus` 展示后台原因。
+
+### 测试
+新增 offscreen 暂停/取消/keepalive 4 条、flow 直连/代理/取消/超时/恢复 5 条、popup 状态 1 条、dom 按钮 1 条；
+合计 **105** 个用例，`npm test`（含 `tsc --noEmit`）全绿。
+
+### 已知限制
+- 暂停的已下载分片在内存里；浏览器重启后任务消失，直连路径暂停超过约 5 分钟可能被 Chrome 单请求上限回收
+  （页面代理路径按批通信，不受影响）。
+- 暂停中的任务占住唯一传输位；页面代理下载仍需来源页面保持打开。
+
+---
+
 ## [2026-12-12] — 修复：CDN 只回 Allow-Origin 时页面代理取流失败（Failed to fetch）
 
 ### 现象

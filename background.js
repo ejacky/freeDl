@@ -489,6 +489,9 @@ const TASK_TIMEOUT_MS = 30 * 60 * 1000;
 const SEGMENT_TIMEOUT_MS = 30000;
 const PROXY_BATCH_SIZE = 3;
 
+// 暂停上限：必须小于 TASK_TIMEOUT_MS，否则暂停期间直连的 start 请求会先超时
+let PAUSE_MAX_MS = 20 * 60 * 1000;
+
 let taskSeq = 0;
 
 function nextTaskId(url) {
@@ -501,7 +504,8 @@ function findTaskByUrl(url) {
     const key = mediaKeyFor(url);
     return downloadQueue.find(t =>
         mediaKeyFor(t.url) === key &&
-        (t.status === 'active' || t.status === 'queued' || t.status === 'cancelling' || t.status === 'saving')
+        (t.status === 'active' || t.status === 'queued' || t.status === 'paused' ||
+            t.status === 'cancelling' || t.status === 'saving')
     );
 }
 
@@ -513,6 +517,7 @@ function queueSnapshot() {
         tabId: t.tabId,
         videoName: t.videoName,
         status: t.status,
+        phase: t.phase || 'preparing',
         percentage: t.percentage
     }));
 }
@@ -526,16 +531,25 @@ async function restoreQueue() {
     try {
         const data = await chrome.storage.session.get(KEYS.QUEUE);
         const saved = Array.isArray(data[KEYS.QUEUE]) ? /** @type {any[]} */ (data[KEYS.QUEUE]) : [];
-        const orphan = saved.find(t => t.status === 'active' || t.status === 'cancelling' || t.status === 'saving');
+        const orphan = saved.find(t =>
+            t.status === 'active' || t.status === 'paused' ||
+            t.status === 'cancelling' || t.status === 'saving'
+        );
         if (orphan) {
             // 被 SW 生命周期打断，不是用户的错，不该记成「下载失败」
-            notifyTaskFinished({
+            // 先把中断历史写进 storage，再清队列；否则 popup 重开时可能先读到旧历史
+            await notifyTaskFinished({
                 ...orphan,
                 outcome: 'interrupted',
-                errorMessage: '浏览器回收了后台进程，下载已中断，可重试'
+                errorMessage: orphan.status === 'paused'
+                    ? '暂停期间后台被回收，进度已丢失，可重试'
+                    : '浏览器回收了后台进程，下载已中断，可重试'
             });
             try {
-                await chrome.runtime.sendMessage({ action: MSG.cancelStreamDownload });
+                await chrome.runtime.sendMessage({ action: MSG.cancelStreamDownload, taskId: orphan.taskId });
+            } catch {}
+            try {
+                await chrome.runtime.sendMessage({ action: MSG.abortProxyTask, taskId: orphan.taskId });
             } catch {}
         }
     } catch (e) {
@@ -604,16 +618,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case MSG.checkDownloadStatus:
-            sendResponse({
+            // SW 刚醒时先等队列恢复完成，避免把半恢复状态回给 popup
+            queueReady.then(() => sendResponse({
                 isDownloading: downloadQueue.length > 0,
                 queue: queueSnapshot()
-            });
+            }));
             return true;
 
         case MSG.cancelDownload:
             cancelDownload(message.taskId)
                 .then(() => sendResponse({ success: true }))
                 .catch(err => sendResponse({ success: false, error: err.message }));
+            return true;
+
+        case MSG.pauseDownload:
+            pauseDownload(message.taskId)
+                .then(res => sendResponse(res))
+                .catch(err => sendResponse({ success: false, error: err.message }));
+            return true;
+
+        case MSG.resumeDownload:
+            resumeDownload(message.taskId)
+                .then(res => sendResponse(res))
+                .catch(err => sendResponse({ success: false, error: err.message }));
+            return true;
+
+        case MSG.keepalive:
+            // offscreen 在任务期间定期发来，仅用于重置 SW 空闲计时
+            sendResponse({ success: true });
             return true;
     }
 });
@@ -676,9 +708,9 @@ function sendQueueUpdate() {
 
 // 显式终态：popup 不再靠百分比/队列消失去猜结果
 function notifyTaskFinished(task) {
-    recordHistory(task, task.outcome, task.errorMessage);
+    const written = recordHistory(task, task.outcome, task.errorMessage);
 
-    if (!progressPort) return;
+    if (!progressPort) return written;
     try {
         progressPort.postMessage({
             type: 'taskFinished',
@@ -691,6 +723,7 @@ function notifyTaskFinished(task) {
             live: !!task.live
         });
     } catch {}
+    return written;
 }
 
 // ========== Download History ==========
@@ -746,6 +779,7 @@ function recordHistory(task, outcome, error) {
     }).catch(() => {
         // 写历史失败不能影响下载本身
     });
+    return historyChain;
 }
 
 async function downloadM3U8Video(m3u8Url, videoName, tabId) {
@@ -754,7 +788,10 @@ async function downloadM3U8Video(m3u8Url, videoName, tabId) {
         url: m3u8Url,
         tabId,
         videoName,
-        status: downloadQueue.some(t => t.status === 'active') ? 'queued' : 'active',
+        // 暂停中的任务仍占着唯一的传输位，新下载排队等它继续/取消
+        status: downloadQueue.some(t => t.status === 'active' || t.status === 'paused')
+            ? 'queued' : 'active',
+        phase: 'preparing',
         percentage: 0,
         cancelled: false
     };
@@ -891,6 +928,11 @@ async function startActualDownload(task) {
             throw new Error('M3U8 文件中未找到有效的视频片段');
         }
 
+        // 暂停需要知道走哪条通道（代理路径的分片由正在等待的循环持有）
+        task.transport = (fetched.viaProxy && tabId) ? 'proxy' : 'offscreen';
+        task.phase = 'downloading';
+        sendQueueUpdate();
+
         // 没有 ENDLIST 的清单是直播：内容会持续变化，历史里需要降级标注
         task.live = !/#EXT-X-ENDLIST/i.test(fetched.text);
 
@@ -906,7 +948,7 @@ async function startActualDownload(task) {
 
         const filename = `${safeFileName(videoName)}.mp4`;
         task.filename = filename;
-        if (fetched.viaProxy && tabId) {
+        if (task.transport === 'proxy') {
             await downloadViaContentScript(tabId, segments, filename, task);
         } else {
             await downloadViaOffscreen(segments.map(s => ({
@@ -921,15 +963,19 @@ async function startActualDownload(task) {
     } catch (error) {
         const cancelled = task.cancelled || error.name === 'AbortError';
         task.outcome = cancelled ? 'cancelled' : (task.interrupted ? 'interrupted' : 'failed');
-        task.errorMessage = cancelled ? null : error.message;
+        // 暂停超时是「主动中断」，错误文案用 interruptReason，而不是撤销流的内部错误
+        task.errorMessage = cancelled
+            ? null
+            : (task.interrupted && task.interruptReason ? task.interruptReason : error.message);
 
         if (cancelled) {
             log('Download cancelled:', url);
         } else {
             warn('Download failed:', error);
-            reportTaskError(task, error.message);
+            reportTaskError(task, task.errorMessage);
         }
     } finally {
+        clearPauseTimer(task);
         notifyTaskFinished(task);
         downloadQueue = downloadQueue.filter(t => t.taskId !== task.taskId);
         persistQueue();
@@ -948,6 +994,8 @@ async function startActualDownload(task) {
 }
 
 async function cancelDownload(taskId) {
+    await queueReady;
+
     const task = downloadQueue.find(t => t.taskId === taskId);
     if (!task) return; // 已经结束的任务不报错
 
@@ -957,6 +1005,7 @@ async function cancelDownload(taskId) {
     }
 
     task.cancelled = true;
+    clearPauseTimer(task);
 
     if (task.status === 'queued') {
         downloadQueue = downloadQueue.filter(t => t.taskId !== taskId);
@@ -971,12 +1020,138 @@ async function cancelDownload(taskId) {
     persistQueue();
     sendQueueUpdate();
 
+    // 暂停中的任务：唤醒等待，让下载循环走到取消分支
+    task.resumeWaiters?.reject(new DOMException('Cancelled', 'AbortError'));
+    task.resumeWaiters = null;
+
     try {
         await chrome.runtime.sendMessage({ action: MSG.cancelStreamDownload, taskId });
     } catch {}
     try {
         await chrome.runtime.sendMessage({ action: MSG.abortProxyTask, taskId });
     } catch {}
+}
+
+// ========== Pause / Resume ==========
+function clearPauseTimer(task) {
+    if (task.pauseTimer) {
+        clearTimeout(task.pauseTimer);
+        task.pauseTimer = null;
+    }
+}
+
+function startPauseTimer(task) {
+    clearPauseTimer(task);
+    task.pauseTimer = setTimeout(() => {
+        interruptPausedTask(task).catch(() => {});
+    }, PAUSE_MAX_MS);
+}
+
+async function pauseDownload(taskId) {
+    await queueReady;
+
+    const find = () => downloadQueue.find(t => t.taskId === taskId);
+    const task = find();
+    if (!task) return { success: false, error: '该下载已不在队列（后台可能被回收）' };
+    if (task.status === 'paused') return { success: true };
+    if (task.status !== 'active') return { success: false, error: '当前状态不能暂停' };
+    // 播放列表还没取完：此时没有 offscreen 可以保活，直接提示稍后再试
+    if (!task.transport) return { success: false, error: '正在获取播放列表，请稍后再试' };
+
+    if (task.transport === 'offscreen') {
+        const res = await sendToOffscreen({ action: MSG.pauseStreamDownload, taskId }, 10000)
+            .catch(e => ({ success: false, error: e.message }));
+
+        // 暂停请求返回时，任务可能刚好下载完成并收尾
+        const current = find();
+        if (!current || current.status !== 'active') {
+            return { success: false, error: (res && res.error) || '下载已结束，无法暂停' };
+        }
+        if (!res || !res.success) {
+            return { success: false, error: (res && res.error) || '暂停失败' };
+        }
+
+        const total = Number(res.total) || 0;
+        const completed = Number(res.completed) || 0;
+        if (total > 0) current.percentage = Math.min(99, Math.round(completed / total * 100));
+    }
+
+    task.status = 'paused';
+    startPauseTimer(task);
+    persistQueue();
+    sendQueueUpdate();
+    return { success: true };
+}
+
+async function resumeDownload(taskId) {
+    await queueReady;
+
+    const task = downloadQueue.find(t => t.taskId === taskId);
+    if (!task) return { success: false, error: '该下载已不在队列（后台可能被回收），可重新下载' };
+    if (task.status !== 'paused') return { success: false, error: '任务不在暂停中' };
+
+    clearPauseTimer(task);
+    task.status = 'active';
+    persistQueue();
+    sendQueueUpdate();
+
+    if (task.transport === 'offscreen') {
+        // 只是解除 offscreen 的暂停；下载完成仍由原先的 start 流程收尾，
+        // 不把 popup 的响应卡在整个剩余下载上
+        const res = await sendToOffscreen({ action: MSG.resumeStreamDownload, taskId }, 10000)
+            .catch(e => ({ success: false, error: e.message }));
+        if (!res || !res.success) {
+            const current = downloadQueue.find(t => t.taskId === taskId);
+            if (current && current.status === 'active') {
+                current.status = 'paused';
+                startPauseTimer(current);
+                persistQueue();
+                sendQueueUpdate();
+            }
+            return { success: false, error: (res && res.error) || '继续下载失败' };
+        }
+    } else {
+        // 代理路径：唤醒等在某批之前的循环
+        const waiter = task.resumeWaiters;
+        task.resumeWaiters = null;
+        if (waiter) waiter.resolve();
+    }
+
+    return { success: true };
+}
+
+async function interruptPausedTask(task) {
+    if (!task || task.status !== 'paused') return;
+
+    task.interrupted = true;
+    task.interruptReason = `暂停超过 ${Math.round(PAUSE_MAX_MS / 60000)} 分钟，已中断，可重新下载`;
+    task.status = 'cancelling';
+    clearPauseTimer(task);
+    persistQueue();
+    sendQueueUpdate();
+
+    // 代理路径：唤醒暂停等待，循环会按 interrupted 收尾
+    task.resumeWaiters?.reject(new Error(task.interruptReason));
+    task.resumeWaiters = null;
+
+    // 直连路径：中止 offscreen 的流；原本挂起的 start 请求会以失败返回，
+    // 由 startActualDownload 的 catch 记成 interrupted
+    if (task.transport === 'offscreen') {
+        try {
+            await sendToOffscreen({ action: MSG.cancelStreamDownload, taskId: task.taskId }, 10000);
+        } catch {}
+    }
+}
+
+// 代理路径的暂停点：每批开始前检查；唤醒后再确认取消/中断
+function waitWhilePaused(task) {
+    if (task.status !== 'paused') return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        task.resumeWaiters = { resolve, reject };
+    }).then(() => {
+        if (task.cancelled) throw new DOMException('Cancelled', 'AbortError');
+        if (task.interrupted) throw new Error(task.interruptReason || '已中断');
+    });
 }
 
 // ========== Download Transports ==========
@@ -1001,6 +1176,8 @@ async function downloadViaContentScript(tabId, segments, filename, task) {
     try {
         for (let i = 0; i < segments.length; i += PROXY_BATCH_SIZE) {
             if (task.cancelled) throw new DOMException('Cancelled', 'AbortError');
+            if (task.interrupted) throw new Error(task.interruptReason || '已中断');
+            await waitWhilePaused(task);
 
             const batch = segments.slice(i, i + PROXY_BATCH_SIZE);
             const results = await Promise.allSettled(batch.map(seg =>
@@ -1192,4 +1369,5 @@ chrome.runtime.onSuspend.addListener(() => {
     closeOffscreenDocument();
 });
 
-restoreQueue();
+// 消息处理器（暂停/继续/取消）先等队列恢复完成，避免 SW 刚醒时的启动竞态
+const queueReady = restoreQueue();

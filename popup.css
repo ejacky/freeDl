@@ -462,6 +462,23 @@ body {
     color: #d32f2f;
 }
 
+.btn-pause:hover {
+    background: #fff8e1;
+    border-color: #ffe082;
+}
+
+.btn-pause:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* 暂停中的任务：第一次点取消进入「确认」态 */
+.btn-dl.armed {
+    background: #fce4ec;
+    border-color: #ef9a9a;
+    color: #d32f2f;
+}
+
 /* ===== Item Thumb ===== */
 .item-thumb-slot {
     flex: 0 0 auto;
@@ -485,12 +502,36 @@ body {
 
 /* ===== Item Error Line ===== */
 .item-error {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-size: 10px;
     color: #EF4444;
     margin-top: 2px;
+    min-width: 0;
+}
+
+.item-error-text {
+    flex: 1 1 auto;
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.item-retry {
+    flex: 0 0 auto;
+    font-size: 10px;
+    color: #EF4444;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    text-decoration: underline;
+}
+
+.item-retry:hover {
+    color: #B91C1C;
 }
 
 /* ===== Item Status ===== */
@@ -508,6 +549,7 @@ body {
 .item-status.unsupported { color: #6B7280; }
 .item-status.saving { color: #0EA5E9; }
 .item-status.active { color: #2196F3; }
+.item-status.paused { color: #FF9800; }
 .item-status.queued { color: #F59E0B; }
 .item-status.cancelling { color: #94A3B8; }
 
@@ -517,6 +559,7 @@ body {
 }
 
 .url-item[data-status="active"] { border-left-color: #2196F3; }
+.url-item[data-status="paused"] { border-left-color: #FF9800; }
 .url-item[data-status="queued"] { border-left-color: #F59E0B; }
 .url-item[data-status="saving"] { border-left-color: #0EA5E9; }
 .url-item[data-status="downloaded"] { border-left-color: #10B981; }

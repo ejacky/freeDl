@@ -177,6 +177,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // ========== Progress Port ==========
+    // 队列状态以 SW 为准：包括「空队列」——SW 被回收后必须把幽灵 paused/active 清掉
+    async function refreshQueueState() {
+        let res = null;
+        try {
+            res = await chrome.runtime.sendMessage({ action: MSG.checkDownloadStatus });
+        } catch {}
+
+        applyQueueState(Array.isArray(res?.queue) ? res.queue : []);
+        updateGlobalProgress(queueList);
+
+        try {
+            history = await loadHistoryCache();
+        } catch {}
+        applyHistoryToItems();
+        updateHistoryLink();
+    }
+
     function connectProgressPort() {
         try {
             progressPort = chrome.runtime.connect({ name: 'downloadProgress' });
@@ -189,11 +206,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             warn('Progress port connect failed:', e);
         }
 
-        chrome.runtime.sendMessage({ action: MSG.checkDownloadStatus }, (res) => {
-            if (res?.isDownloading && res.queue) {
-                applyQueueState(res.queue);
-            }
-        });
+        // 空队列也要应用：否则 SW 回收后行会一直停在 paused
+        refreshQueueState().catch(() => {});
     }
 
     function handleProgressMessage(msg) {
@@ -225,6 +239,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     function applyTaskOutcome(msg) {
         const item = findItemByKey(msg.mediaKey);
         if (!item) return;
+
+        if (msg.outcome === 'cancelled') {
+            // 取消不写历史；给本会话一个明确的「已取消」，并保留重新下载入口
+            item.baseStatus = 'available';
+            item.errorMessage = '';
+            item.sessionCancelled = true;
+            item.sessionFailed = false;
+            item.historyAt = 0;
+            item.status = resolveStatus(item, queueByKey);
+            refreshItemDom(item);
+            progressContainer.classList.add('hidden');
+            return;
+        }
 
         const next = nextBaseStatus(item.baseStatus, msg.outcome, msg.error);
         item.baseStatus = next.baseStatus;
@@ -258,8 +285,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             const q = queueByKey.get(item.mediaKey);
             if (q) {
                 item.taskId = q.taskId;
+                item.phase = q.phase || '';
                 item.percentage = q.percentage || 0;
             } else {
+                item.phase = '';
                 item.percentage = item.baseStatus === 'downloaded' ? 100 : 0;
             }
             item.status = resolveStatus(item, queueByKey);
@@ -301,16 +330,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function updateGlobalProgress(queue) {
-        const active = queue.find(t => t.status === 'active');
-        if (active) {
-            updateGlobalBar(active.percentage || 0);
-        } else {
+        const task = queue.find(t => t.status === 'active' || t.status === 'paused');
+        if (!task) {
             progressContainer.classList.add('hidden');
+            return;
+        }
+        const pct = task.percentage || 0;
+        if (task.status === 'paused') {
+            updateGlobalBar(pct, `已暂停 · ${Math.round(pct)}%`, true);
+        } else {
+            updateGlobalBar(pct);
         }
     }
 
-    function updateGlobalBar(pct, msg) {
-        if (pct > 0) {
+    function updateGlobalBar(pct, msg, forceVisible = false) {
+        if (pct > 0 || forceVisible) {
             progressContainer.classList.remove('hidden');
             progressFill.style.width = `${pct}%`;
             progressText.textContent = msg || `下载中... ${Math.round(pct)}%`;
@@ -439,6 +473,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             currentVideoUrl = pickCurrentVideoUrl(result);
             expandOthers = false;
             renderVideoList();
+            // 队列快照可能早于 allItems 建好就回来了，这里补应用一次（含空队列）
+            applyQueueState(queueList);
+            updateGlobalProgress(queueList);
 
             const lastError = await takeLastError();
             if (lastError) {
@@ -687,10 +724,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                         ${item.hasSeparateAudio ? '<span class="audio-tag" title="该源把音轨单独提供，下载结果为无声视频">音轨分离</span>' : ''}
                         ${item.encrypted ? '<span class="proxy-tag" title="HLS AES-128 加密，下载时会自动解密">加密</span>' : ''}
                     </div>
-                    <div class="item-error hidden"></div>
+                    <div class="item-error hidden">
+                        <span class="item-error-text"></span>
+                        <button class="item-retry hidden" type="button">重新下载</button>
+                    </div>
                 </div>
                 <div class="item-actions">
                     <button class="btn-item btn-dl" title="下载">⬇</button>
+                    <button class="btn-item btn-pause hidden" title="暂停" aria-label="暂停">⏸</button>
                     <button class="btn-item btn-del" title="删除">✕</button>
                 </div>
             </div>
@@ -701,11 +742,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             e.stopPropagation();
             startDownload(item);
         });
+        el.querySelector('.btn-pause').addEventListener('click', (e) => {
+            e.stopPropagation();
+            togglePause(item);
+        });
+        el.querySelector('.item-retry').addEventListener('click', (e) => {
+            e.stopPropagation();
+            startDownload(item);
+        });
         el.querySelector('.btn-del').addEventListener('click', (e) => {
             e.stopPropagation();
             deleteUrl(item);
         });
 
+        updateItemButtons(el, item);
         renderThumbInto(el.querySelector('.item-thumb-slot'), item);
 
         return el;
@@ -808,21 +858,33 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (statusEl) {
             statusEl.className = 'item-status ' + item.status;
             statusEl.textContent = statusLabel(item, queueList);
+            statusEl.title = item.status === 'paused'
+                ? '最多暂停 20 分钟；继续或取消后可下载其它视频'
+                : '';
         }
 
-        // 失败/中断：行内给一行原因，tooltip 里放全文
+        // 失败/中断：行内给一行原因 + 显式的「重新下载」入口
         const errEl = el.querySelector('.item-error');
         if (errEl) {
-            const showError = (item.status === 'failed' || item.status === 'interrupted') && item.errorMessage;
-            errEl.textContent = showError ? item.errorMessage : '';
-            errEl.title = showError ? item.errorMessage : '';
-            errEl.classList.toggle('hidden', !showError);
+            const failed = item.status === 'failed' || item.status === 'interrupted';
+            const errText = errEl.querySelector('.item-error-text');
+            const retryBtn = errEl.querySelector('.item-retry');
+            if (errText) errText.textContent = failed ? (item.errorMessage || '下载未完成') : '';
+            errEl.title = failed ? (item.errorMessage || '') : '';
+            errEl.classList.toggle('hidden', !failed);
+            if (retryBtn) retryBtn.classList.toggle('hidden', !failed);
         }
 
-        // 按钮：在途 → 取消；已下载 → 重新下载；失败 → 重试；暂不支持 → 禁用
+        updateItemButtons(el, item);
+    }
+
+    // 按钮：在途 → 取消；已下载 → 重新下载；失败 → 重试；active/paused → 暂停/继续
+    function updateItemButtons(el, item) {
+        const inFlight = item.status === 'active' || item.status === 'queued' ||
+            item.status === 'cancelling' || item.status === 'paused';
+
         const dlBtn = el.querySelector('.btn-dl');
         if (dlBtn) {
-            const inFlight = item.status === 'active' || item.status === 'queued' || item.status === 'cancelling';
             if (inFlight) {
                 dlBtn.textContent = '⏹';
                 dlBtn.title = '取消';
@@ -832,27 +894,75 @@ document.addEventListener('DOMContentLoaded', async () => {
                     : (item.status === 'failed' || item.status === 'interrupted') ? '重试' : '下载';
             }
             dlBtn.disabled = item.status === 'unsupported' || item.status === 'saving';
+            // 暂停中取消：第一次点击只把按钮置为「确认取消」，避免误丢进度
+            dlBtn.classList.toggle('armed', !!(item.cancelArmed && inFlight));
+            if (item.cancelArmed && inFlight) {
+                dlBtn.textContent = '✕';
+                dlBtn.title = '确认取消（会丢弃已下载进度）';
+            }
+        }
+
+        const pauseBtn = el.querySelector('.btn-pause');
+        if (pauseBtn) {
+            const visible = item.status === 'active' || item.status === 'paused';
+            const preparing = item.status === 'active' && item.phase === 'preparing';
+            pauseBtn.classList.toggle('hidden', !visible);
+            pauseBtn.textContent = item.status === 'paused' ? '▶' : '⏸';
+            pauseBtn.title = item.status === 'paused' ? '继续'
+                : (preparing ? '正在获取播放列表，稍后可暂停' : '暂停');
+            pauseBtn.setAttribute('aria-label', pauseBtn.title);
+            pauseBtn.disabled = preparing || item.status === 'cancelling' || item.status === 'saving';
         }
     }
 
     // ========== Actions ==========
+    function clearCancelArm(item) {
+        if (item.cancelArmTimer) {
+            clearTimeout(item.cancelArmTimer);
+            item.cancelArmTimer = null;
+        }
+        item.cancelArmed = false;
+    }
+
+    // 暂停中的任务已经下了不少数据，取消前要求二次确认
+    function armCancel(item) {
+        clearCancelArm(item);
+        item.cancelArmed = true;
+        refreshItemDom(item);
+        item.cancelArmTimer = setTimeout(() => {
+            item.cancelArmed = false;
+            item.cancelArmTimer = null;
+            refreshItemDom(item);
+        }, 3000);
+    }
+
     async function startDownload(item) {
         if (item.status === 'unsupported') {
             showStatus('该视频暂不支持下载（加密流或 BYTERANGE 清单）', 'error');
             return;
         }
 
-        // 在途任务 → 取消
-        if (item.status === 'active' || item.status === 'queued' || item.status === 'cancelling') {
+        // 在途任务（含暂停）→ 取消
+        if (item.status === 'active' || item.status === 'queued' ||
+            item.status === 'cancelling' || item.status === 'paused') {
+            if (item.status === 'paused' && !item.cancelArmed) {
+                armCancel(item);
+                showStatus('再点一次「取消」确认：会丢弃已下载进度', 'info');
+                return;
+            }
+            clearCancelArm(item);
             const res = await chrome.runtime
                 .sendMessage({ action: MSG.cancelDownload, taskId: item.taskId || item.url })
                 .catch(() => null);
             if (res?.success === false) showStatus(res.error || '取消失败', 'error');
             else showStatus('已取消下载', 'info');
+            await refreshQueueState();
             return;
         }
 
         try {
+            item.sessionCancelled = false;
+            clearCancelArm(item);
             // 跨站/页面已切走时不能用当前页面做代理，传 0 让后台只走直连
             const tabId = proxyTabIdFor(item, tabInfoCache);
             // 显示什么名字就存成什么名字
@@ -876,7 +986,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 refreshItemDom(item);
                 showStatus('下载失败: ' + item.errorMessage, 'error');
             } else {
-                showStatus('下载已加入队列', 'success');
+                const blockedByPaused = queueList.some(t => t.status === 'paused');
+                showStatus(blockedByPaused
+                    ? '已加入队列：暂停中的下载占用下载位，继续或取消它后才会开始'
+                    : '下载已加入队列',
+                    blockedByPaused ? 'info' : 'success');
             }
         } catch (e) {
             item.baseStatus = 'failed';
@@ -887,9 +1001,34 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    async function togglePause(item) {
+        if (item.status !== 'active' && item.status !== 'paused') return;
+
+        clearCancelArm(item);
+        const pausing = item.status === 'active';
+        try {
+            const res = await chrome.runtime.sendMessage({
+                action: pausing ? MSG.pauseDownload : MSG.resumeDownload,
+                taskId: item.taskId || item.url
+            });
+            if (res?.success === false) {
+                showStatus(res.error || (pausing ? '暂停失败' : '继续失败'), 'error');
+            } else {
+                showStatus(pausing ? '已暂停下载' : '已继续下载', 'info');
+            }
+            // 任务可能已不在队列（后台被回收）：以 SW 的队列 + 历史为准重绘
+            await refreshQueueState();
+        } catch (e) {
+            showStatus('操作失败: ' + e.message, 'error');
+            await refreshQueueState();
+        }
+    }
+
     async function deleteUrl(item) {
         try {
-            const inFlight = item.status === 'active' || item.status === 'queued' || item.status === 'cancelling';
+            clearCancelArm(item);
+            const inFlight = item.status === 'active' || item.status === 'queued' ||
+                item.status === 'cancelling' || item.status === 'paused';
             if (inFlight) {
                 // 先取消再删行，避免「行没了但还在后台下载」
                 await chrome.runtime
@@ -1055,6 +1194,7 @@ function resolveStatus(item, queueByKey) {
     if (q) {
         if (q.status === 'saving') return 'saving';
         if (q.status === 'active') return 'active';
+        if (q.status === 'paused') return 'paused';
         if (q.status === 'queued') return 'queued';
         if (q.status === 'cancelling') return 'cancelling';
     }
@@ -1080,7 +1220,10 @@ function statusLabel(item, queue) {
     switch (item.status) {
         case 'unsupported': return '暂不支持';
         case 'saving': return '正在保存…';
-        case 'active': return `下载中 ${item.percentage || 0}%`;
+        case 'active': return item.phase === 'preparing'
+            ? '准备中…'
+            : `下载中 ${item.percentage || 0}%`;
+        case 'paused': return `已暂停 ${item.percentage || 0}%`;
         case 'queued': {
             const queued = (queue || []).filter(t => t.status === 'queued');
             const idx = queued.findIndex(t => t.mediaKey === item.mediaKey);
@@ -1095,7 +1238,7 @@ function statusLabel(item, queue) {
             return when ? `上次失败 · ${when}` : '下载失败';
         }
         case 'downloaded': return item.live ? '已下载（直播）' : '已下载';
-        default: return '可下载';
+        default: return item.sessionCancelled ? '已取消' : '可下载';
     }
 }
 
@@ -1110,7 +1253,8 @@ function nextBaseStatus(currentBase, outcome, error) {
 const MAX_SOURCE_GROUPS = 12;
 
 function isInFlightStatus(status) {
-    return status === 'active' || status === 'queued' || status === 'cancelling' || status === 'saving';
+    return status === 'active' || status === 'paused' ||
+        status === 'queued' || status === 'cancelling' || status === 'saving';
 }
 
 // 未校验的条目先按 (tabId, origin) 归组；来源是「每个 URL 自己的站」
